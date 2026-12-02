@@ -63,6 +63,7 @@ import { isSyntheticPlaceholderEmail, resolveVerifiedSubscriptionEmail, sanitize
 import { applySecurityHeaders } from "../server/middleware/security.ts";
 import { validateProductionEnv } from "../server/config/envValidator.ts";
 import { createOtpSession, verifyOtpSession } from "../server/auth/otpService.ts";
+import { handleSendVerificationEmailRequest } from "../server/auth/emailVerificationService.ts";
 import { resolveSmsProvider } from "../server/sms/ISmsProvider.ts";
 import { mintFirebaseCustomToken } from "../server/auth/customTokenService.ts";
 import { formatIraqiPhone, isIraqiPhoneValid } from "../services/phoneUtils.ts";
@@ -1212,6 +1213,11 @@ export default {
             { status: 503, headers: responseHeaders }
           );
         }
+      }
+
+      // POST /api/auth/email/send-verification
+      if (pathname === "/api/auth/email/send-verification" && request.method === "POST") {
+        return handleSendVerificationEmailRequest(request, env, responseHeaders);
       }
 
       // POST /api/auth/phone/send-otp
@@ -4034,7 +4040,9 @@ export default {
         }
 
         // 🚨 AUTHENTICATION: Verified Firebase Token is the ONLY authoritative identity
-        const authResult = await verifyAuthWorker(request, env, responseHeaders);
+        const authResult = await verifyAuthWorker(request, env, responseHeaders, {
+          requireEmailVerified: false,
+        });
         if (authResult instanceof Response) return authResult;
 
         const verifiedUid = authResult.user.uid;

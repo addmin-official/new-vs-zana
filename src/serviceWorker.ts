@@ -5,6 +5,29 @@
 
 import { startSync } from "./offline/syncQueue.ts";
 
+export const OBSOLETE_PRIVATE_API_CACHES: readonly string[] = ["api-responses-cache"];
+
+/**
+ * Safely deletes explicitly identified obsolete private API caches while preserving
+ * legitimate static asset, public curriculum, and unrelated browser caches.
+ * Idempotent and non-blocking.
+ */
+export async function purgeObsoletePrivateApiCaches(): Promise<string[]> {
+  if (typeof caches === "undefined") {
+    return [];
+  }
+  const deleted: string[] = [];
+  for (const cacheName of OBSOLETE_PRIVATE_API_CACHES) {
+    try {
+      const removed = await caches.delete(cacheName);
+      if (removed) deleted.push(cacheName);
+    } catch {
+      // Non-fatal: never block Service Worker lifecycle or app startup
+    }
+  }
+  return deleted;
+}
+
 export interface ServiceWorkerState {
   isRegistered: boolean;
   isOnline: boolean;
@@ -90,6 +113,8 @@ class ServiceWorkerManager {
         scope: "/",
         ...(isDev ? { type: "module" as const } : {}),
       });
+
+      void purgeObsoletePrivateApiCaches();
 
       this.state = {
         ...this.state,

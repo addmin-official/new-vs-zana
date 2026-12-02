@@ -42,6 +42,7 @@ const AdminDashboard = lazyWithRetry(() => import("./pages/AdminDashboard.tsx").
 const AdminRoute = lazyWithRetry(() => import("./auth/adminGuard.ts").then((m) => ({ default: m.AdminRoute })));
 const RegisterScreen = lazyWithRetry(() => import("./pages/Register.tsx").then((m) => ({ default: m.Register })));
 const ForgotPasswordScreen = lazyWithRetry(() => import("./screens/ForgotPasswordScreen.tsx").then((m) => ({ default: m.ForgotPasswordScreen })));
+const AuthActionScreen = lazyWithRetry(() => import("./screens/AuthActionScreen.tsx").then((m) => ({ default: m.AuthActionScreen })));
 const PedagogicalHubScreen = lazyWithRetry(() => import("./screens/PedagogicalHubScreen.tsx"));
 const OnboardingScreen = lazyWithRetry(() => import("./screens/OnboardingScreen.tsx").then((m) => ({ default: m.OnboardingScreen })));
 const LoginScreen = lazyWithRetry(() => import("./pages/Login.tsx").then((m) => ({ default: m.Login })));
@@ -158,7 +159,7 @@ export default function App() {
     // If explicitly on a public auth screen (/login, /register, /forgot-password, /welcome), render it immediately
     if (typeof window !== "undefined") {
       const p = window.location.pathname.replace(/\/+$/, "");
-      if (p === "/login" || p === "/register" || p === "/forgot-password" || p === "/welcome") {
+      if (p === "/login" || p === "/register" || p === "/forgot-password" || p === "/auth/action" || p === "/welcome") {
         return false;
       }
     }
@@ -188,11 +189,12 @@ export default function App() {
       window.history.replaceState(null, "", "/login");
     }
   }, []);
-  const [authScreen, setAuthScreen] = useState<"welcome" | "login" | "register" | "forgot-password">(() => {
+  const [authScreen, setAuthScreen] = useState<"welcome" | "login" | "register" | "forgot-password" | "auth-action">(() => {
     if (typeof window !== "undefined") {
       const p = window.location.pathname.replace(/\/+$/, "");
       if (p === "/register") return "register";
       if (p === "/forgot-password") return "forgot-password";
+      if (p === "/auth/action") return "auth-action";
       if (p === "/login") return "login";
       if (p === "/welcome" || p === "") return "welcome";
       return "login";
@@ -202,7 +204,7 @@ export default function App() {
   const [isAuthExplicit, setIsAuthExplicit] = useState<boolean>(() => {
     if (typeof window !== "undefined") {
       const p = window.location.pathname.replace(/\/+$/, "");
-      return p === "/login" || p === "/register" || p === "/forgot-password" || p === "/welcome";
+      return p === "/login" || p === "/register" || p === "/forgot-password" || p === "/auth/action" || p === "/welcome";
     }
     return false;
   });
@@ -392,6 +394,9 @@ export default function App() {
           setIsAuthExplicit(true);
         } else if (path === "/forgot-password") {
           setAuthScreen("forgot-password");
+          setIsAuthExplicit(true);
+        } else if (path === "/auth/action") {
+          setAuthScreen("auth-action");
           setIsAuthExplicit(true);
         } else if (path === "/login") {
           setAuthScreen("login");
@@ -583,6 +588,22 @@ export default function App() {
                   regData.stream
                 );
                 setActiveTabState("home");
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      );
+    }
+
+    if (authScreen === "auth-action") {
+      return (
+        <ErrorBoundary>
+          <Suspense fallback={<ScreenLoadingFallback />}>
+            <AuthActionScreen
+              onNavigateToLogin={() => navigateAuth("login")}
+              onNavigateToRegister={() => navigateAuth("register")}
+              onVerificationComplete={() => {
+                setCurrentUser(getCurrentUser());
               }}
             />
           </Suspense>

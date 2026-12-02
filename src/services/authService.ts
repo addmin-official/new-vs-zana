@@ -17,6 +17,10 @@ import {
   PhoneAuthProvider,
   linkWithCredential,
   signInWithCustomToken,
+  checkActionCode,
+  applyActionCode,
+  reload,
+  type ActionCodeInfo,
 } from "firebase/auth";
 import { getFirebaseAuth } from "./firebase.ts";
 import { verifyFirebaseIdToken, VerifiedTokenClaims } from "../server/auth/tokenVerification.ts";
@@ -242,11 +246,100 @@ export async function registerWithEmail(
   return cred.user;
 }
 
+export async function waitForAuthReady(): Promise<User | null> {
+  const auth = getFirebaseAuth();
+  if (!auth) return getCurrentUser();
+  try {
+    if (typeof (auth as unknown as { authStateReady?: () => Promise<void> }).authStateReady === "function") {
+      await (auth as unknown as { authStateReady: () => Promise<void> }).authStateReady();
+    }
+  } catch {
+    // Fall through to currentUser check
+  }
+  return auth.currentUser;
+}
+
+function validateOobCode(oobCode: string): string {
+  const cleanCode = oobCode.trim();
+  if (!cleanCode || cleanCode.length < 4 || cleanCode.length > 1024 || /[\s<>]/.test(cleanCode)) {
+    const err = new Error("Invalid action code") as Error & { code: string };
+    err.code = "auth/invalid-action-code";
+    throw err;
+  }
+  return cleanCode;
+}
+
+export async function inspectEmailActionCode(oobCode: string): Promise<ActionCodeInfo> {
+  const auth = getFirebaseAuth();
+  if (!auth) {
+    throw new Error("سێرڤەری Firebase پەیوەست نییە. تکایە دووبارە هەوڵ بدەرەوە.");
+  }
+  const cleanCode = validateOobCode(oobCode);
+  return checkActionCode(auth, cleanCode);
+}
+
+export async function verifyEmailActionCode(
+  oobCode: string
+): Promise<{ status: "verified" | "already-verified" }> {
+  const auth = getFirebaseAuth();
+  if (!auth) {
+    throw new Error("سێرڤەری Firebase پەیوەست نییە. تکایە دووبارە هەوڵ بدەرەوە.");
+  }
+  const cleanCode = validateOobCode(oobCode);
+  await waitForAuthReady();
+
+  try {
+    await applyActionCode(auth, cleanCode);
+    if (auth.currentUser) {
+      await reload(auth.currentUser);
+      setLocalAuthUser(auth.currentUser);
+      notifyAuthListeners(auth.currentUser);
+    }
+    return { status: "verified" };
+  } catch (err: unknown) {
+    const code = typeof err === "object" && err !== null && "code" in err
+      ? String((err as { code: unknown }).code)
+      : "";
+    if (
+      (code === "auth/invalid-action-code" || code === "auth/expired-action-code") &&
+      auth.currentUser
+    ) {
+      try {
+        await reload(auth.currentUser);
+        if (auth.currentUser.emailVerified) {
+          setLocalAuthUser(auth.currentUser);
+          notifyAuthListeners(auth.currentUser);
+          return { status: "already-verified" };
+        }
+      } catch {
+        // Fall through
+      }
+    }
+    throw err;
+  }
+}
+
+export async function refreshCurrentUserEmailVerification(uid?: string): Promise<boolean> {
+  const user = await waitForAuthReady();
+  const auth = getFirebaseAuth();
+  const activeUser = auth?.currentUser || user;
+  if (!activeUser) return false;
+  if (uid && activeUser.uid !== uid) return false;
+  await reload(activeUser);
+  setLocalAuthUser(activeUser);
+  notifyAuthListeners(activeUser);
+  return Boolean(activeUser.emailVerified);
+}
+
 /**
  * Send Firebase email verification link to the current or specified user.
+ * Prefers ZANA's backend Resend + Identity Toolkit endpoint, falling back
+ * to Firebase client sendEmailVerification when the backend email provider
+ * is not yet configured (HTTP 503).
  */
 export async function sendVerificationEmail(
-  targetUser?: User | null
+  targetUser?: User | null,
+  returnTo?: "/register" | "/login"
 ): Promise<{ ok: boolean; error?: string }> {
   const auth = getFirebaseAuth();
   const user = targetUser ?? auth?.currentUser ?? null;
@@ -256,6 +349,60 @@ export async function sendVerificationEmail(
   if (user.emailVerified) {
     return { ok: true };
   }
+
+  if (typeof window !== "undefined" && typeof fetch === "function" && typeof user.getIdToken === "function") {
+    const currentPath = window.location?.pathname?.replace(/\/+$/, "");
+    const resolvedReturnTo =
+      returnTo || (currentPath === "/register" || currentPath === "/login" ? currentPath : undefined);
+    try {
+      const idToken = await user.getIdToken();
+      if (idToken) {
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+        let res: Response;
+        try {
+          res = await fetch("/api/auth/email/send-verification", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              origin: window.location?.origin,
+              displayName: user.displayName || undefined,
+              returnTo: resolvedReturnTo,
+            }),
+            signal: controller?.signal,
+          });
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+        }
+
+        if (res.ok) {
+          return { ok: true };
+        }
+
+        const payload = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          detail?: string;
+        };
+
+        if (res.status === 429 || payload.error === "TOO_MANY_REQUESTS") {
+          return { ok: false, error: payload.detail || "تکایە کەمێک چاوەڕێ بکە پێش دووبارە ناردنەوە." };
+        }
+
+        if (res.status !== 503 && payload.error !== "EMAIL_PROVIDER_NOT_CONFIGURED") {
+          return {
+            ok: false,
+            error: payload.detail || "ناردنی ئیمەیڵی پشتڕاستکردنەوە سەرکەوتوو نەبوو. تکایە دووبارە هەوڵ بدەرەوە.",
+          };
+        }
+      }
+    } catch {
+      // Fall through to Firebase client fallback
+    }
+  }
+
   try {
     await sendEmailVerification(user);
     return { ok: true };
@@ -368,6 +515,15 @@ export async function logoutUser(): Promise<void> {
       );
       keysToRemove.forEach((k) => localStorage.removeItem(k));
     } catch {}
+
+    if (typeof caches !== "undefined") {
+      try {
+        await Promise.all([
+          caches.delete("api-responses-cache"),
+          caches.delete("curriculum-cache"),
+        ]);
+      } catch {}
+    }
   }
 }
 
