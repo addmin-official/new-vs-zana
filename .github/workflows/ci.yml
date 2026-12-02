@@ -48,7 +48,7 @@ jobs:
         run: npm ci
 
       - name: Run Isolated Firestore Rules Emulator Suite
-        run: npx firebase-tools emulators:exec --only firestore --project zana-rules-test "npm run test:firestore-rules"
+        run: npx firebase emulators:exec --non-interactive --only firestore --project zana-rules-test "npm run test:firestore-rules"
 
   validate:
     name: Validate Codebase (Preflight & Quality)
