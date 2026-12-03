@@ -24,11 +24,13 @@ export default defineConfig(({ mode }) => {
         manifest: false,
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,webp}'],
+          globIgnores: ['books/**', '**/node_modules/**/*', 'sw.js', 'workbox-*.js', 'sw-legacy-cleanup.js', 'stats.html', 'bundle-stats.html'],
+          importScripts: ['/sw-legacy-cleanup.js'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024, // 5MB limit
           runtimeCaching: [
             {
-              // Cache curriculum data (CacheFirst, 7 days)
-              urlPattern: /^https?:\/\/.*\/api\/curriculum\/.*/i,
+              // Cache ONLY explicitly approved public curriculum outline GET endpoints (CacheFirst, 7 days)
+              urlPattern: /^https?:\/\/.*\/api\/curriculum\/[^/]+\/[^/]+\/outline$/i,
               handler: 'CacheFirst',
               options: {
                 cacheName: 'curriculum-cache',
@@ -37,12 +39,17 @@ export default defineConfig(({ mode }) => {
                   maxAgeSeconds: 7 * 24 * 60 * 60, // 7 days
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
             {
-              // Cache static assets (CacheFirst, 30 days)
+              // Never cache authenticated, personalized, or private API endpoints (/api/auth, /api/student, /api/admin, /api/subscription, /api/chat, /api/curriculum/pages, etc.)
+              urlPattern: /^https?:\/\/.*\/api\/.*/i,
+              handler: 'NetworkOnly',
+            },
+            {
+              // Cache static assets and on-demand textbook images (CacheFirst, 30 days)
               urlPattern: /\.(?:png|jpg|jpeg|svg|webp|gif|woff2?|ttf)$/i,
               handler: 'CacheFirst',
               options: {
@@ -52,23 +59,7 @@ export default defineConfig(({ mode }) => {
                   maxAgeSeconds: 30 * 24 * 60 * 60, // 30 days
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
-                },
-              },
-            },
-            {
-              // Cache only public read-only health/curriculum API responses (never cache user-specific auth, subscription, student, or receipt endpoints)
-              urlPattern: /^https?:\/\/.*\/api\/(?:health|curriculum)\b.*/i,
-              handler: 'NetworkFirst',
-              options: {
-                cacheName: 'api-responses-cache',
-                networkTimeoutSeconds: 5,
-                expiration: {
-                  maxEntries: 50,
-                  maxAgeSeconds: 60 * 60, // 1 hour
-                },
-                cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
@@ -80,7 +71,7 @@ export default defineConfig(({ mode }) => {
         },
       }),
       visualizer({
-        filename: 'dist/client/stats.html',
+        filename: 'coverage/bundle-stats.html',
         open: false,
         gzipSize: true,
         brotliSize: true,
