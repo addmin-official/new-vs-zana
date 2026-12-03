@@ -369,19 +369,21 @@ describe("ZANA Auth & Session Persistence System", () => {
       const fs = await import("fs");
       const path = await import("path");
       const viteCfg = fs.readFileSync(path.resolve(process.cwd(), "vite.config.ts"), "utf8");
-      const cacheRuleMatch = viteCfg.match(
-        /urlPattern:\s*(\/\^https\?:\\\/\\\/\.\*\\\/api\\\/[^\r\n,]+),\s*\n\s*handler:\s*'NetworkFirst'[\s\S]*?cacheName:\s*'api-responses-cache'/
+      expect(viteCfg).not.toContain("api-responses-cache");
+
+      const networkOnlyMatch = viteCfg.match(
+        /urlPattern:\s*(\/\^https\?:\\\/\\\/\.\*\\\/api\\\/[^\r\n,]+),\s*\n\s*handler:\s*'NetworkOnly'/
       );
-      expect(cacheRuleMatch).not.toBeNull();
-      const patternBody = cacheRuleMatch![1];
+      expect(networkOnlyMatch).not.toBeNull();
+      const patternBody = networkOnlyMatch![1];
       const regex = new RegExp(patternBody.slice(1, patternBody.lastIndexOf("/")), patternBody.slice(patternBody.lastIndexOf("/") + 1));
 
       expect(regex.test("https://zana.idggov.tech/api/curriculum/pages")).toBe(true);
       expect(regex.test("https://zana.idggov.tech/api/health")).toBe(true);
-      expect(regex.test("https://zana.idggov.tech/api/subscription/status")).toBe(false);
-      expect(regex.test("https://zana.idggov.tech/api/student/profile")).toBe(false);
-      expect(regex.test("https://zana.idggov.tech/api/student/onboard")).toBe(false);
-      expect(regex.test("https://zana.idggov.tech/api/trial/start")).toBe(false);
+      expect(regex.test("https://zana.idggov.tech/api/subscription/status")).toBe(true);
+      expect(regex.test("https://zana.idggov.tech/api/student/profile")).toBe(true);
+      expect(regex.test("https://zana.idggov.tech/api/student/onboard")).toBe(true);
+      expect(regex.test("https://zana.idggov.tech/api/trial/start")).toBe(true);
 
       const loginSrc = fs.readFileSync(path.resolve(process.cwd(), "src/pages/Login.tsx"), "utf8");
       const registerSrc = fs.readFileSync(path.resolve(process.cwd(), "src/pages/Register.tsx"), "utf8");
