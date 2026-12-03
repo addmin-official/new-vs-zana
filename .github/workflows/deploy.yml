@@ -9,16 +9,15 @@ on:
 
 permissions:
   contents: read
-  pull-requests: write
-  deployments: write
 
 jobs:
-  deploy-firebase:
-    name: Build, Audit & Deploy to Firebase Hosting
+  build-client:
+    name: Build & Verify Firebase Client
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     env:
       FIREBASE_PROJECT_ID: "gen-lang-client-0009572581"
-      FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -45,35 +44,58 @@ jobs:
       - name: Build Production Client
         env:
           NODE_ENV: production
-          VITE_FIREBASE_PROJECT_ID: ${{ env.FIREBASE_PROJECT_ID }}
-          VITE_FIREBASE_API_KEY: ${{ secrets.VITE_FIREBASE_API_KEY }}
+          VITE_FIREBASE_PROJECT_ID: ${{ vars.VITE_FIREBASE_PROJECT_ID || env.FIREBASE_PROJECT_ID }}
+          VITE_FIREBASE_API_KEY: ${{ vars.VITE_FIREBASE_API_KEY || (github.event_name != 'pull_request' && secrets.VITE_FIREBASE_API_KEY || '') }}
           VITE_FIREBASE_AUTH_DOMAIN: "${{ env.FIREBASE_PROJECT_ID }}.firebaseapp.com"
           VITE_FIREBASE_STORAGE_BUCKET: "${{ env.FIREBASE_PROJECT_ID }}.firebasestorage.app"
-          VITE_FIREBASE_APP_ID: ${{ secrets.VITE_FIREBASE_APP_ID }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID || (github.event_name != 'pull_request' && secrets.VITE_FIREBASE_APP_ID || '') }}
         run: |
           npm run build:client
 
-      - name: Verify Build Artifacts
+      - name: Verify Build Artifacts & PWA Precache
         run: |
           test -d dist/client
           test -f dist/client/index.html
-          echo "Verified dist/client build artifacts ready for Firebase Hosting deployment."
+          npm run verify:pwa
+          echo "Verified dist/client build artifacts and PWA service worker."
 
-      # PR Preview Channel Deploy
-      - name: Deploy to Firebase Preview Channel
-        if: github.event_name == 'pull_request' && env.FIREBASE_SERVICE_ACCOUNT != ''
-        uses: FirebaseExtended/action-hosting-deploy@v0
+      - name: Upload Built Client Artifacts
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
         with:
-          repoToken: "${{ secrets.GITHUB_TOKEN }}"
-          firebaseServiceAccount: "${{ secrets.FIREBASE_SERVICE_ACCOUNT }}"
-          projectId: ${{ env.FIREBASE_PROJECT_ID }}
-          channelId: "preview-${{ github.event.pull_request.number }}"
-          expires: 7d
+          name: firebase-client-dist
+          path: dist/client/
 
-      # Production Live Deploy on push to main
+  deploy-firebase:
+    name: Deploy to Firebase Live Hosting
+    needs: build-client
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      deployments: write
+    env:
+      FIREBASE_PROJECT_ID: "gen-lang-client-0009572581"
+      FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+    steps:
+      - name: Checkout Code (Trusted Main Ref Only)
+        uses: actions/checkout@v4
+
+      - name: Download Built Client Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: firebase-client-dist
+          path: dist/client/
+
+      - name: Verify Downloaded Client Artifacts
+        run: |
+          test -d dist/client
+          test -f dist/client/index.html
+          test -f dist/client/sw.js
+
+      # Production Live Deploy strictly from trusted main branch
       - name: Deploy to Firebase Production Hosting
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.FIREBASE_SERVICE_ACCOUNT != ''
+        if: env.FIREBASE_SERVICE_ACCOUNT != ''
         uses: FirebaseExtended/action-hosting-deploy@v0
         with:
           repoToken: "${{ secrets.GITHUB_TOKEN }}"
@@ -84,9 +106,9 @@ jobs:
       - name: Notice when Firebase Service Account is not configured
         if: env.FIREBASE_SERVICE_ACCOUNT == ''
         run: |
-          echo "::notice title=Firebase Hosting Skipped::FIREBASE_SERVICE_ACCOUNT secret is not configured in repository settings. Production assets are served via Cloudflare Workers (zana.idggov.tech)."
+          echo "::notice title=Firebase Hosting Skipped::FIREBASE_SERVICE_ACCOUNT secret is not configured in repository settings. Production assets are served via Cloudflare Workers (zana-ai.tech)."
 
-      # Lighthouse CI Audit Gate
+      # Lighthouse CI Audit Gate (main branch only)
       - name: Run Lighthouse CI Performance Audit
         if: env.FIREBASE_SERVICE_ACCOUNT != ''
         uses: treosh/lighthouse-ci-action@v12
