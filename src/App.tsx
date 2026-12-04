@@ -25,6 +25,13 @@ import { ProtectedStudentRoute } from "./routes/ProtectedStudentRoute.tsx";
 import type { PedagogyPillarTab } from "./screens/PedagogicalHubScreen.tsx";
 import { lazyWithRetry } from "./utils/lazyWithRetry.ts";
 import { ZanaSmartBoard } from "./features/smartboard/ZanaSmartBoard.tsx";
+import {
+  extractReferralCodeFromUrl,
+  savePendingReferralCode,
+  getPendingReferralCode,
+  clearPendingReferralCode,
+} from "./utils/referralStorage.ts";
+import { validateReferralCodeApi, attributeStudentApi } from "./services/partnershipService.ts";
 
 // Lazy-loaded routes with automatic retry and reload on new version deployments
 const Home = lazyWithRetry(() => import("./pages/Home.tsx").then((m) => ({ default: m.Home })));
@@ -42,6 +49,8 @@ const AdminDashboard = lazyWithRetry(() => import("./pages/AdminDashboard.tsx").
 const AdminRoute = lazyWithRetry(() => import("./auth/adminGuard.ts").then((m) => ({ default: m.AdminRoute })));
 const RegisterScreen = lazyWithRetry(() => import("./pages/Register.tsx").then((m) => ({ default: m.Register })));
 const ForgotPasswordScreen = lazyWithRetry(() => import("./screens/ForgotPasswordScreen.tsx").then((m) => ({ default: m.ForgotPasswordScreen })));
+const AuthActionScreen = lazyWithRetry(() => import("./screens/AuthActionScreen.tsx").then((m) => ({ default: m.AuthActionScreen })));
+const TeacherPartnerDashboard = lazyWithRetry(() => import("./pages/TeacherPartnerDashboard.tsx").then((m) => ({ default: m.TeacherPartnerDashboard })));
 const PedagogicalHubScreen = lazyWithRetry(() => import("./screens/PedagogicalHubScreen.tsx"));
 const OnboardingScreen = lazyWithRetry(() => import("./screens/OnboardingScreen.tsx").then((m) => ({ default: m.OnboardingScreen })));
 const LoginScreen = lazyWithRetry(() => import("./pages/Login.tsx").then((m) => ({ default: m.Login })));
@@ -73,9 +82,12 @@ const PATH_TO_TAB: Record<string, NavItemKey> = {
   "/rooms": "rooms",
   "/admin": "admin",
   "/admin/students": "admin",
+  "/admin/partners": "admin",
   "/admin/content": "admin",
   "/admin/system": "admin",
   "/admin/flags": "admin",
+  "/partner": "partner",
+  "/teacher-partner": "partner",
   "/profile": "profile",
   "/settings": "settings",
 };
@@ -91,6 +103,7 @@ const TAB_TO_PATH: Record<NavItemKey, string> = {
   plan: "/plan",
   rooms: "/rooms",
   report: "/profile",
+  partner: "/partner",
   admin: "/admin",
   profile: "/profile",
   settings: "/settings",
@@ -136,6 +149,7 @@ const routePrefetchMap: Partial<Record<NavItemKey, () => Promise<unknown>>> = {
   plan: () => import("./pages/StudyPathManager.tsx"),
   rooms: () => import("./pages/StudyRooms.tsx"),
   report: () => import("./pages/ParentReport.tsx"),
+  partner: () => import("./pages/TeacherPartnerDashboard.tsx"),
   admin: () => import("./pages/AdminDashboard.tsx"),
   profile: () => import("./pages/ProfileAndSettings.tsx"),
   settings: () => import("./pages/ProfileAndSettings.tsx"),
@@ -155,10 +169,15 @@ export default function App() {
   // Authentication & Initialization State (Firebase Auth is the sole authority)
   const [currentUser, setCurrentUser] = useState<User | null>(() => getCurrentUser());
   const [authLoading, setAuthLoading] = useState<boolean>(() => {
-    // If explicitly on a public auth screen (/login, /register, /forgot-password, /welcome), render it immediately
+    // If explicitly on a public auth screen (/login, /register, /forgot-password, /auth/action, /welcome), render it immediately
     if (typeof window !== "undefined") {
       const p = window.location.pathname.replace(/\/+$/, "");
-      if (p === "/login" || p === "/register" || p === "/forgot-password" || p === "/welcome") {
+      const params = new URLSearchParams(window.location.search);
+      const isAuthActionUrl =
+        p === "/auth/action" ||
+        p === "/__/auth/action" ||
+        (params.get("mode") === "verifyEmail" && Boolean(params.get("oobCode")));
+      if (p === "/login" || p === "/register" || p === "/forgot-password" || p === "/welcome" || isAuthActionUrl) {
         return false;
       }
     }
@@ -188,9 +207,17 @@ export default function App() {
       window.history.replaceState(null, "", "/login");
     }
   }, []);
-  const [authScreen, setAuthScreen] = useState<"welcome" | "login" | "register" | "forgot-password">(() => {
+  const [authScreen, setAuthScreen] = useState<"welcome" | "login" | "register" | "forgot-password" | "auth-action">(() => {
     if (typeof window !== "undefined") {
       const p = window.location.pathname.replace(/\/+$/, "");
+      const params = new URLSearchParams(window.location.search);
+      if (
+        p === "/auth/action" ||
+        p === "/__/auth/action" ||
+        (params.get("mode") === "verifyEmail" && Boolean(params.get("oobCode")))
+      ) {
+        return "auth-action";
+      }
       if (p === "/register") return "register";
       if (p === "/forgot-password") return "forgot-password";
       if (p === "/login") return "login";
@@ -202,7 +229,12 @@ export default function App() {
   const [isAuthExplicit, setIsAuthExplicit] = useState<boolean>(() => {
     if (typeof window !== "undefined") {
       const p = window.location.pathname.replace(/\/+$/, "");
-      return p === "/login" || p === "/register" || p === "/forgot-password" || p === "/welcome";
+      const params = new URLSearchParams(window.location.search);
+      const isAuthActionUrl =
+        p === "/auth/action" ||
+        p === "/__/auth/action" ||
+        (params.get("mode") === "verifyEmail" && Boolean(params.get("oobCode")));
+      return p === "/login" || p === "/register" || p === "/forgot-password" || p === "/welcome" || isAuthActionUrl;
     }
     return false;
   });
@@ -349,6 +381,12 @@ export default function App() {
           } else if (check.isNewUser) {
             setIsForcedOnboarding(true);
           }
+          const pendingRef = getPendingReferralCode();
+          if (pendingRef) {
+            void attributeStudentApi(pendingRef, "link")
+              .catch(() => {})
+              .finally(() => clearPendingReferralCode());
+          }
         } catch (e) {
           console.warn("Returning user profile check failed:", e);
         }
@@ -364,6 +402,25 @@ export default function App() {
       unsubFirebase();
     };
   }, [smoothFinishLoading, resetProfileOnly]);
+
+  // Capture and validate referral codes from /r/:code or ?ref=:code
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const refCode = extractReferralCodeFromUrl(window.location.pathname, window.location.search);
+    if (!refCode) return;
+    void validateReferralCodeApi(refCode)
+      .then((res) => {
+        if (res.valid && res.referralCode) {
+          savePendingReferralCode(res.referralCode);
+        }
+      })
+      .catch(() => {});
+    if (window.location.pathname.startsWith("/r/")) {
+      window.history.replaceState(null, "", "/register");
+      setAuthScreen("register");
+      setIsAuthExplicit(true);
+    }
+  }, []);
 
   // Save session recovery position as student studies
   useEffect(() => {
@@ -387,7 +444,10 @@ export default function App() {
       if (typeof window !== "undefined") {
         const path = window.location.pathname.replace(/\/+$/, "") || "/";
         setIsBrainActive(path.startsWith("/admin/brain"));
-        if (path === "/register") {
+        if (path === "/auth/action" || path === "/__/auth/action") {
+          setAuthScreen("auth-action");
+          setIsAuthExplicit(true);
+        } else if (path === "/register") {
           setAuthScreen("register");
           setIsAuthExplicit(true);
         } else if (path === "/forgot-password") {
@@ -590,6 +650,22 @@ export default function App() {
       );
     }
 
+    if (authScreen === "auth-action") {
+      return (
+        <ErrorBoundary>
+          <Suspense fallback={<ScreenLoadingFallback />}>
+            <AuthActionScreen
+              onNavigateToLogin={() => navigateAuth("login")}
+              onNavigateToRegister={() => navigateAuth("register")}
+              onVerificationComplete={() => {
+                setCurrentUser(getCurrentUser());
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      );
+    }
+
     if (authScreen === "forgot-password") {
       return (
         <ErrorBoundary>
@@ -771,6 +847,8 @@ export default function App() {
         return <StudyRooms />;
       case "report":
         return <ParentReport profile={effectiveProfile} />;
+      case "partner":
+        return <TeacherPartnerDashboard onBackToApp={() => setActiveTab("home")} />;
       case "admin":
         return (
           <AdminRoute fallbackRedirect="/home">
@@ -827,6 +905,7 @@ export default function App() {
     plan: "پلانی خوێندن (Study Path)",
     rooms: "ژووری خوێندنی بەکۆمەڵ (Study Rooms)",
     report: "ڕاپۆرتی هوشیاری باوان (Parent Report)",
+    partner: "بەرنامەی هاوبەشی مامۆستایان 🎓",
     admin: "بەڕێوەبەرایەتی سیستم (Admin Console)",
     profile: "پڕۆفایل و ڕێکخستنەکان 👤",
     settings: "ڕێکخستنەکان",
