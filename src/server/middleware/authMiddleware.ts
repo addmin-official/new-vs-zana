@@ -95,13 +95,28 @@ export async function verifyAuthToken(
 }
 
 /**
- * Worker-compatible auth guard for student-scoped AI routes.
- * Returns { user } if valid, or a 401 Response if unauthenticated.
+ * Enforce verified email for password-authenticated Firebase accounts (SEC-05).
+ * Google, Phone OTP, custom-token phone sessions, and non-password providers
+ * are unaffected.
+ */
+export function isEmailVerificationSatisfied(user: AuthenticatedUser): boolean {
+  const provider = (user.claims?.firebase as { sign_in_provider?: string } | undefined)?.sign_in_provider;
+  if (provider === "password") {
+    return user.claims?.email_verified === true;
+  }
+  return true;
+}
+
+/**
+ * Worker-compatible auth guard for student-scoped AI and protected routes.
+ * Returns { user } if valid, 401 if unauthenticated, or 403 if password user
+ * has not verified their email address (unless requireEmailVerified === false).
  */
 export async function verifyAuthWorker(
   request: Request,
   env: { FIREBASE_PROJECT_ID?: string; NODE_ENV?: string; ZANA_ENV?: string; ALLOW_TEST_AUTH_MOCK?: string; [key: string]: unknown },
-  responseHeaders?: Headers | Record<string, string>
+  responseHeaders?: Headers | Record<string, string>,
+  options?: { requireEmailVerified?: boolean }
 ): Promise<{ user: AuthenticatedUser } | Response> {
   const authHeader = request.headers.get("Authorization");
   const result = await verifyAuthToken(
@@ -122,6 +137,23 @@ export async function verifyAuthWorker(
       }),
       {
         status: 401,
+        headers,
+      }
+    );
+  }
+
+  const requireVerified = options?.requireEmailVerified !== false;
+  if (requireVerified && !isEmailVerificationSatisfied(result.user)) {
+    const headers = new Headers(responseHeaders);
+    headers.set("Content-Type", "application/json");
+
+    return new Response(
+      JSON.stringify({
+        error: "EMAIL_NOT_VERIFIED",
+        detail: "تکایە سەرەتا ئیمەیڵەکەت پشتڕاست بکەرەوە.",
+      }),
+      {
+        status: 403,
         headers,
       }
     );

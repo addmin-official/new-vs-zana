@@ -57,7 +57,7 @@ import {
   type DurableObjectNamespaceLike,
 } from "../core/brain/durable/AdminCommandCoordinator.ts";
 import { AdminD1Repository, type D1DatabaseLike } from "../core/brain/storage/AdminD1Repository.ts";
-import { enforceAiRateLimit } from "../server/middleware/rateLimiter.ts";
+import { enforceAiRateLimit, enforceReferralValidateRateLimit } from "../server/middleware/rateLimiter.ts";
 import { verifyAuthWorker, type AuthenticatedUser } from "../server/middleware/authMiddleware.ts";
 import { isSyntheticPlaceholderEmail, resolveVerifiedSubscriptionEmail, sanitizeVerifiedSubscriptionEmail } from "../server/auth/verifiedEmail.ts";
 import { applySecurityHeaders } from "../server/middleware/security.ts";
@@ -65,7 +65,23 @@ import { validateProductionEnv } from "../server/config/envValidator.ts";
 import { createOtpSession, verifyOtpSession } from "../server/auth/otpService.ts";
 import { resolveSmsProvider } from "../server/sms/ISmsProvider.ts";
 import { mintFirebaseCustomToken } from "../server/auth/customTokenService.ts";
+import { handleSendVerificationEmailRequest } from "../server/auth/emailVerificationService.ts";
 import { formatIraqiPhone, isIraqiPhoneValid } from "../services/phoneUtils.ts";
+import {
+  registerTeacherPartner,
+  adminManageTeacherPartner,
+  validateReferralCode,
+  attributeStudentToTeacher,
+  getStudentAttributionInfo,
+  processVerifiedPaymentCommission,
+  reverseCommissionForPayment,
+  getTeacherDashboardData,
+  requestTeacherPayout,
+  adminProcessPayout,
+  getAdminPartnershipOverview,
+  getPayoutCommissions,
+  runScheduledCommissionRelease,
+} from "../server/partnership/partnershipService.ts";
 
 export { AdminCommandDO };
 
@@ -135,6 +151,9 @@ export interface Env {
   DB?: D1DatabaseLike;
   AUDIT_HMAC_SECRET?: string;
   FIREBASE_SERVICE_ACCOUNT_KEY?: string;
+  FIREBASE_SERVICE_ACCOUNT_JSON?: string;
+  RESEND_API_KEY?: string;
+  RESEND_FROM_EMAIL?: string;
   SMS_PROVIDER?: string;
   TWILIO_ACCOUNT_SID?: string;
   TWILIO_AUTH_TOKEN?: string;
@@ -1212,6 +1231,11 @@ export default {
             { status: 503, headers: responseHeaders }
           );
         }
+      }
+
+      // POST /api/auth/email/send-verification
+      if (pathname === "/api/auth/email/send-verification" && request.method === "POST") {
+        return handleSendVerificationEmailRequest(request, env, responseHeaders);
       }
 
       // POST /api/auth/phone/send-otp
@@ -3557,6 +3581,22 @@ export default {
               await upsertSubStmt.run();
             }
 
+            // Revenue Sharing Engine: Create 14-day held commission ledger entry if student is attributed
+            let commissionResult: { created: boolean; reason?: string; ledgerEntry?: unknown } = {
+              created: false,
+            };
+            try {
+              commissionResult = await processVerifiedPaymentCommission(env.DB, {
+                paymentId: receiptId,
+                studentId: receipt.user_id,
+                subscriptionId: receipt.user_id,
+                planId,
+                verifiedAt: now,
+              });
+            } catch (commErr) {
+              console.warn("[Worker] Commission processing notice:", commErr);
+            }
+
             // In-app student notification (schema-compliant, non-blocking for approval)
             try {
               const notifId = `notif_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
@@ -3581,6 +3621,7 @@ export default {
               JSON.stringify({
                 ok: true,
                 message: `پسوولەی (${receiptId}) پەسەندکرا و هەژماری (${receipt.user_id}) بۆ ماوەی (${planId === "yearly" ? "ساڵانە" : "مانگانە"}) تا ${new Date(endsAt).toLocaleDateString("en-GB")} کرا بە Active.`,
+                commissionCreated: commissionResult.created,
               }),
               { status: 200, headers: responseHeaders }
             );
@@ -3613,6 +3654,199 @@ export default {
         } catch (dbErr: unknown) {
           return new Response(
             JSON.stringify({ error: "DATABASE_ERROR", detail: (dbErr as Error)?.message || String(dbErr) }),
+            { status: 500, headers: responseHeaders }
+          );
+        }
+      }
+
+      // ==========================================
+      // ADMIN TEACHER PARTNERSHIP & PAYOUT ROUTES
+      // ==========================================
+      if (pathname === "/api/admin/partners/overview" && request.method === "GET") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DB binding not configured" }), {
+            status: 503,
+            headers: responseHeaders,
+          });
+        }
+        try {
+          const overview = await getAdminPartnershipOverview(env.DB);
+          return new Response(JSON.stringify({ ok: true, ...overview }), {
+            status: 200,
+            headers: responseHeaders,
+          });
+        } catch (dbErr: unknown) {
+          console.error("[/api/admin/partners/overview] D1 error:", (dbErr as Error)?.message || String(dbErr));
+          return new Response(
+            JSON.stringify({ error: "DATABASE_ERROR", detail: "کێشەیەک لە بنکەی زانیاری ڕوویدا. تکایە دواتر هەوڵ بدەرەوە." }),
+            { status: 500, headers: responseHeaders }
+          );
+        }
+      }
+
+      if (pathname === "/api/admin/partners/action" && request.method === "POST") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DB binding not configured" }), {
+            status: 503,
+            headers: responseHeaders,
+          });
+        }
+        try {
+          const body = (await request.json().catch(() => ({}))) as {
+            teacherId?: string;
+            action?: "approve" | "reject" | "suspend" | "reactivate";
+            reason?: string;
+          };
+          const teacherId = body.teacherId?.trim();
+          const action = body.action;
+          if (!teacherId || !action || !["approve", "reject", "suspend", "reactivate"].includes(action)) {
+            return new Response(
+              JSON.stringify({ error: "INVALID_REQUEST", detail: "teacherId and valid action are required." }),
+              { status: 400, headers: responseHeaders }
+            );
+          }
+          const result = await adminManageTeacherPartner(env.DB, {
+            teacherId,
+            action,
+            adminUid: verifiedAdmin?.uid,
+            adminEmail: verifiedAdmin?.email || "addmin.official.idg@gmail.com",
+            reason: body.reason,
+          });
+          if (!result.ok) {
+            return new Response(JSON.stringify({ ok: false, error: result.code, detail: result.error }), {
+              status: result.status,
+              headers: responseHeaders,
+            });
+          }
+          return new Response(JSON.stringify({ ok: true, partner: result.partner }), {
+            status: 200,
+            headers: responseHeaders,
+          });
+        } catch (dbErr: unknown) {
+          console.error("[/api/admin/partners/action] D1 error:", (dbErr as Error)?.message || String(dbErr));
+          return new Response(
+            JSON.stringify({ error: "DATABASE_ERROR", detail: "کێشەیەک لە بنکەی زانیاری ڕوویدا. تکایە دواتر هەوڵ بدەرەوە." }),
+            { status: 500, headers: responseHeaders }
+          );
+        }
+      }
+
+      if (pathname === "/api/admin/commissions/reverse" && request.method === "POST") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DB binding not configured" }), {
+            status: 503,
+            headers: responseHeaders,
+          });
+        }
+        try {
+          const body = (await request.json().catch(() => ({}))) as {
+            paymentId?: string;
+            reason?: string;
+          };
+          const paymentId = body.paymentId?.trim();
+          if (!paymentId) {
+            return new Response(JSON.stringify({ error: "INVALID_REQUEST", detail: "paymentId is required." }), {
+              status: 400,
+              headers: responseHeaders,
+            });
+          }
+          const result = await reverseCommissionForPayment(env.DB, {
+            paymentId,
+            reason: body.reason,
+            adminId: verifiedAdmin?.uid || verifiedAdmin?.email || "admin",
+          });
+          if (!result.ok) {
+            return new Response(JSON.stringify({ ok: false, error: result.code, detail: result.error }), {
+              status: result.status,
+              headers: responseHeaders,
+            });
+          }
+          return new Response(JSON.stringify({ ok: true, ledgerEntry: result.ledgerEntry }), {
+            status: 200,
+            headers: responseHeaders,
+          });
+        } catch (dbErr: unknown) {
+          console.error("[/api/admin/commissions/reverse] D1 error:", (dbErr as Error)?.message || String(dbErr));
+          return new Response(
+            JSON.stringify({ error: "DATABASE_ERROR", detail: "کێشەیەک لە بنکەی زانیاری ڕوویدا. تکایە دواتر هەوڵ بدەرەوە." }),
+            { status: 500, headers: responseHeaders }
+          );
+        }
+      }
+
+      if (pathname === "/api/admin/payouts/action" && request.method === "POST") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DB binding not configured" }), {
+            status: 503,
+            headers: responseHeaders,
+          });
+        }
+        try {
+          const body = (await request.json().catch(() => ({}))) as {
+            payoutId?: string;
+            action?: "approve" | "paid" | "reject";
+            transactionReference?: string;
+            notes?: string;
+          };
+          const payoutId = body.payoutId?.trim();
+          const action = body.action;
+          if (!payoutId || !action || !["approve", "paid", "reject"].includes(action)) {
+            return new Response(
+              JSON.stringify({ error: "INVALID_REQUEST", detail: "payoutId and valid action are required." }),
+              { status: 400, headers: responseHeaders }
+            );
+          }
+          const result = await adminProcessPayout(env.DB, {
+            payoutId,
+            action,
+            adminId: verifiedAdmin?.uid || "admin",
+            adminEmail: verifiedAdmin?.email || "addmin.official.idg@gmail.com",
+            transactionReference: body.transactionReference,
+            notes: body.notes,
+          });
+          if (!result.ok) {
+            return new Response(JSON.stringify({ ok: false, error: result.code, detail: result.error }), {
+              status: result.status,
+              headers: responseHeaders,
+            });
+          }
+          return new Response(JSON.stringify({ ok: true, payout: result.payout }), {
+            status: 200,
+            headers: responseHeaders,
+          });
+        } catch (dbErr: unknown) {
+          console.error("[/api/admin/payouts/action] D1 error:", (dbErr as Error)?.message || String(dbErr));
+          return new Response(
+            JSON.stringify({ error: "DATABASE_ERROR", detail: "کێشەیەک لە بنکەی زانیاری ڕوویدا. تکایە دواتر هەوڵ بدەرەوە." }),
+            { status: 500, headers: responseHeaders }
+          );
+        }
+      }
+
+      if (pathname === "/api/admin/payouts/commissions" && request.method === "GET") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DB binding not configured" }), {
+            status: 503,
+            headers: responseHeaders,
+          });
+        }
+        const payoutId = url.searchParams.get("payoutId")?.trim();
+        if (!payoutId) {
+          return new Response(JSON.stringify({ error: "INVALID_REQUEST", detail: "payoutId is required." }), {
+            status: 400,
+            headers: responseHeaders,
+          });
+        }
+        try {
+          const commissions = await getPayoutCommissions(env.DB, payoutId);
+          return new Response(JSON.stringify({ ok: true, commissions }), {
+            status: 200,
+            headers: responseHeaders,
+          });
+        } catch (dbErr: unknown) {
+          console.error("[/api/admin/payouts/commissions] D1 error:", (dbErr as Error)?.message || String(dbErr));
+          return new Response(
+            JSON.stringify({ error: "DATABASE_ERROR", detail: "کێشەیەک لە بنکەی زانیاری ڕوویدا. تکایە دواتر هەوڵ بدەرەوە." }),
             { status: 500, headers: responseHeaders }
           );
         }
@@ -4034,7 +4268,10 @@ export default {
         }
 
         // 🚨 AUTHENTICATION: Verified Firebase Token is the ONLY authoritative identity
-        const authResult = await verifyAuthWorker(request, env, responseHeaders);
+        // Allow unverified password accounts during Step 1 registration trial initialization
+        const authResult = await verifyAuthWorker(request, env, responseHeaders, {
+          requireEmailVerified: false,
+        });
         if (authResult instanceof Response) return authResult;
 
         const verifiedUid = authResult.user.uid;
@@ -4702,6 +4939,237 @@ export default {
       }
 
       // ==========================================
+      // TEACHER PARTNERSHIP & REFERRAL ROUTES
+      // ==========================================
+
+      // GET /api/referrals/validate?code=... (Public validation, shared KV rate-limited, never exposes internal IDs)
+      if (pathname === "/api/referrals/validate" && request.method === "GET") {
+        const refClientIp =
+          request.headers.get("CF-Connecting-IP") || request.headers.get("x-forwarded-for") || "unknown";
+        try {
+          const rlRes = await enforceReferralValidateRateLimit(env, refClientIp, {
+            maxRequests: 30,
+            windowSeconds: 60,
+          });
+          if (rlRes.mode === "local-fallback" && isRateLimited(`ref_validate:${refClientIp}`, 30, 60 * 1000)) {
+            return new Response(
+              JSON.stringify({ ok: false, valid: false, error: "RATE_LIMIT_EXCEEDED" }),
+              { status: 429, headers: responseHeaders }
+            );
+          }
+        } catch (rlErr: unknown) {
+          const msg = (rlErr as Error)?.message;
+          if (msg === "RATE_LIMIT_EXCEEDED") {
+            return new Response(
+              JSON.stringify({ ok: false, valid: false, error: "RATE_LIMIT_EXCEEDED" }),
+              { status: 429, headers: responseHeaders }
+            );
+          }
+          return new Response(
+            JSON.stringify({ ok: false, valid: false, error: "SERVICE_UNAVAILABLE" }),
+            { status: 503, headers: responseHeaders }
+          );
+        }
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), {
+            status: 503,
+            headers: responseHeaders,
+          });
+        }
+        const code = url.searchParams.get("code") || "";
+        try {
+          const result = await validateReferralCode(env.DB, code);
+          return new Response(JSON.stringify({ ok: true, ...result }), {
+            status: 200,
+            headers: responseHeaders,
+          });
+        } catch (dbErr: unknown) {
+          console.error("[/api/referrals/validate] D1 error:", (dbErr as Error)?.message || String(dbErr));
+          return new Response(
+            JSON.stringify({ error: "DATABASE_ERROR", detail: "کێشەیەک لە بنکەی زانیاری ڕوویدا. تکایە دواتر هەوڵ بدەرەوە." }),
+            { status: 500, headers: responseHeaders }
+          );
+        }
+      }
+
+      // POST /api/referrals/attribute (Authenticated student commits referral attribution)
+      if (pathname === "/api/referrals/attribute" && request.method === "POST") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), {
+            status: 503,
+            headers: responseHeaders,
+          });
+        }
+        const authResult = await verifyAuthWorker(request, env, responseHeaders);
+        if (authResult instanceof Response) return authResult;
+        try {
+          const body = (await request.json().catch(() => ({}))) as {
+            referralCode?: string;
+            source?: "link" | "manual" | "registration";
+          };
+          const result = await attributeStudentToTeacher(env.DB, {
+            studentId: authResult.user.uid,
+            referralCode: body.referralCode || "",
+            source: body.source && ["link", "manual", "registration"].includes(body.source) ? body.source : "manual",
+          });
+          if (!result.ok) {
+            return new Response(JSON.stringify({ ok: false, error: result.code, detail: result.error }), {
+              status: result.status,
+              headers: responseHeaders,
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              teacherDisplayName: result.teacherDisplayName,
+              referralCode: result.attribution.referral_code,
+              attributedAt: result.attribution.attributed_at,
+            }),
+            { status: 200, headers: responseHeaders }
+          );
+        } catch (dbErr: unknown) {
+          console.error("[/api/referrals/attribute] D1 error:", (dbErr as Error)?.message || String(dbErr));
+          return new Response(
+            JSON.stringify({ error: "DATABASE_ERROR", detail: "کێشەیەک لە بنکەی زانیاری ڕوویدا. تکایە دواتر هەوڵ بدەرەوە." }),
+            { status: 500, headers: responseHeaders }
+          );
+        }
+      }
+
+      // GET /api/referrals/my-attribution (Authenticated student views their referring teacher)
+      if (pathname === "/api/referrals/my-attribution" && request.method === "GET") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), {
+            status: 503,
+            headers: responseHeaders,
+          });
+        }
+        const authResult = await verifyAuthWorker(request, env, responseHeaders);
+        if (authResult instanceof Response) return authResult;
+        try {
+          const info = await getStudentAttributionInfo(env.DB, authResult.user.uid);
+          return new Response(JSON.stringify({ ok: true, ...info }), {
+            status: 200,
+            headers: responseHeaders,
+          });
+        } catch (dbErr: unknown) {
+          console.error("[/api/referrals/my-attribution] D1 error:", (dbErr as Error)?.message || String(dbErr));
+          return new Response(
+            JSON.stringify({ error: "DATABASE_ERROR", detail: "کێشەیەک لە بنکەی زانیاری ڕوویدا. تکایە دواتر هەوڵ بدەرەوە." }),
+            { status: 500, headers: responseHeaders }
+          );
+        }
+      }
+
+      // POST /api/partners/register (Authenticated teacher registers for partnership)
+      if (pathname === "/api/partners/register" && request.method === "POST") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), {
+            status: 503,
+            headers: responseHeaders,
+          });
+        }
+        const authResult = await verifyAuthWorker(request, env, responseHeaders);
+        if (authResult instanceof Response) return authResult;
+        try {
+          const body = (await request.json().catch(() => ({}))) as {
+            displayName?: string;
+            phone?: string;
+            schoolName?: string;
+            subjectSpecialty?: string;
+          };
+          const result = await registerTeacherPartner(env.DB, {
+            userId: authResult.user.uid,
+            displayName: body.displayName || authResult.user.email || "",
+            phone: body.phone,
+            schoolName: body.schoolName,
+            subjectSpecialty: body.subjectSpecialty,
+            origin: url.origin,
+          });
+          if (!result.ok) {
+            return new Response(JSON.stringify({ ok: false, error: result.code, detail: result.error }), {
+              status: result.status,
+              headers: responseHeaders,
+            });
+          }
+          return new Response(JSON.stringify({ ok: true, partner: result.partner }), {
+            status: 201,
+            headers: responseHeaders,
+          });
+        } catch (dbErr: unknown) {
+          console.error("[/api/partners/register] D1 error:", (dbErr as Error)?.message || String(dbErr));
+          return new Response(
+            JSON.stringify({ error: "DATABASE_ERROR", detail: "کێشەیەک لە بنکەی زانیاری ڕوویدا. تکایە دواتر هەوڵ بدەرەوە." }),
+            { status: 500, headers: responseHeaders }
+          );
+        }
+      }
+
+      // GET /api/partners/me (Authenticated teacher fetches own dashboard data)
+      if (pathname === "/api/partners/me" && request.method === "GET") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), {
+            status: 503,
+            headers: responseHeaders,
+          });
+        }
+        const authResult = await verifyAuthWorker(request, env, responseHeaders);
+        if (authResult instanceof Response) return authResult;
+        try {
+          const data = await getTeacherDashboardData(env.DB, authResult.user.uid);
+          return new Response(JSON.stringify({ ok: true, ...data }), {
+            status: 200,
+            headers: responseHeaders,
+          });
+        } catch (dbErr: unknown) {
+          console.error("[/api/partners/me] D1 error:", (dbErr as Error)?.message || String(dbErr));
+          return new Response(
+            JSON.stringify({ error: "DATABASE_ERROR", detail: "کێشەیەک لە بنکەی زانیاری ڕوویدا. تکایە دواتر هەوڵ بدەرەوە." }),
+            { status: 500, headers: responseHeaders }
+          );
+        }
+      }
+
+      // POST /api/partners/payouts/request (Authenticated teacher requests payout >= 25,000 IQD)
+      if (pathname === "/api/partners/payouts/request" && request.method === "POST") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), {
+            status: 503,
+            headers: responseHeaders,
+          });
+        }
+        const authResult = await verifyAuthWorker(request, env, responseHeaders);
+        if (authResult instanceof Response) return authResult;
+        try {
+          const body = (await request.json().catch(() => ({}))) as {
+            amount?: number;
+            notes?: string;
+          };
+          const result = await requestTeacherPayout(env.DB, {
+            userId: authResult.user.uid,
+            amount: body.amount !== undefined ? Number(body.amount) : undefined,
+            notes: body.notes,
+          });
+          if (!result.ok) {
+            return new Response(JSON.stringify({ ok: false, error: result.code, detail: result.error }), {
+              status: result.status,
+              headers: responseHeaders,
+            });
+          }
+          return new Response(JSON.stringify({ ok: true, payout: result.payout }), {
+            status: 201,
+            headers: responseHeaders,
+          });
+        } catch (dbErr: unknown) {
+          console.error("[/api/partners/payouts/request] D1 error:", (dbErr as Error)?.message || String(dbErr));
+          return new Response(
+            JSON.stringify({ error: "DATABASE_ERROR", detail: "کێشەیەک لە بنکەی زانیاری ڕوویدا. تکایە دواتر هەوڵ بدەرەوە." }),
+            { status: 500, headers: responseHeaders }
+          );
+        }
+      }
+
+      // ==========================================
       // NOTIFICATION SYSTEM ROUTES
       // ==========================================
       if (pathname.startsWith("/api/notifications")) {
@@ -5239,5 +5707,27 @@ export default {
       });
       return new Response(JSON.stringify({ error: getClientSafeErrorMessage(category) }), { status: 500, headers: responseHeaders });
     }
+  },
+
+  async scheduled(
+    event: { scheduledTime?: number; cron?: string },
+    env: Env,
+    ctx?: { waitUntil(promise: Promise<unknown>): void }
+  ) {
+    if (!env.DB) {
+      console.warn("[Worker Cron] DB binding missing; skipping scheduled commission release.");
+      return;
+    }
+    const task = runScheduledCommissionRelease(env.DB, {
+      now: event?.scheduledTime || Date.now(),
+      batchSize: 100,
+    }).then((result) => {
+      console.log("[Worker Cron] commission_release completed:", result);
+      return result;
+    });
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(task);
+    }
+    await task;
   },
 };

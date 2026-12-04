@@ -60,3 +60,80 @@ export async function enforceAiRateLimit(
     await kv.put(key, (count + 1).toString(), { expirationTtl: windowSeconds });
   });
 }
+
+/**
+ * Safely normalizes an IP address for rate-limit key construction.
+ * Falls back to "unknown" if missing or malformed.
+ */
+export function normalizeRateLimitIp(rawIp: string | null | undefined): string {
+  if (!rawIp || typeof rawIp !== "string") return "unknown";
+  const first = rawIp.split(",")[0].trim();
+  if (!first || first.length > 64 || !/^[a-fA-F0-9.:_-]+$/.test(first)) {
+    return "unknown";
+  }
+  return first;
+}
+
+/**
+ * Shared KV-backed rate limiter for public referral validation (`GET /api/referrals/validate`).
+ * - Uses RATE_LIMIT_KV when bound with bounded 60s TTL.
+ * - Note on distributed semantics: `withAtomicKeyLock` serializes concurrent requests within
+ *   a single Worker isolate, while Cloudflare KV is eventually consistent across edge POPs
+ *   (strict cross-POP atomicity would require a Durable Object counter).
+ * - Fails closed with RATE_LIMIT_BACKEND_ERROR on KV read/write failure or missing KV in staging/production.
+ * - Allows explicit local fallback only in local/test environments without RATE_LIMIT_KV.
+ */
+export async function enforceReferralValidateRateLimit(
+  env: RateLimitEnvLike | Record<string, unknown> | undefined,
+  rawIp: string | null | undefined,
+  options: { maxRequests?: number; windowSeconds?: number; now?: number } = {}
+): Promise<{ mode: "kv" | "local-fallback"; count?: number }> {
+  const maxRequests = options.maxRequests ?? 30;
+  const windowSeconds = options.windowSeconds ?? 60;
+  const now = options.now ?? Date.now();
+  const clientIp = normalizeRateLimitIp(rawIp);
+
+  const envLike = env as (RateLimitEnvLike & { ZANA_ENV?: string }) | undefined;
+  const kv = envLike?.RATE_LIMIT_KV;
+  const requiresSharedKv =
+    envLike?.ZANA_ENV === "production" ||
+    envLike?.ZANA_ENV === "staging" ||
+    (typeof process !== "undefined" &&
+      (process.env?.NODE_ENV === "production" ||
+        process.env?.ZANA_ENV === "production" ||
+        process.env?.ZANA_ENV === "staging"));
+
+  if (!kv) {
+    if (requiresSharedKv) {
+      throw new Error("RATE_LIMIT_BACKEND_ERROR");
+    }
+    return { mode: "local-fallback" };
+  }
+
+  // Fixed 1-minute window bucket prevents sliding-window TTL drift under concurrent requests
+  const windowBucket = Math.floor(now / (windowSeconds * 1000));
+  const key = `ratelimit:ref_validate:${clientIp}:${windowBucket}`;
+
+  return withAtomicKeyLock(key, async () => {
+    let rawCount: string | Record<string, unknown> | null;
+    try {
+      rawCount = await kv.get(key);
+    } catch {
+      throw new Error("RATE_LIMIT_BACKEND_ERROR");
+    }
+
+    const count = typeof rawCount === "string" ? parseInt(rawCount, 10) || 0 : 0;
+    if (count >= maxRequests) {
+      throw new Error("RATE_LIMIT_EXCEEDED");
+    }
+
+    const nextCount = count + 1;
+    try {
+      await kv.put(key, String(nextCount), { expirationTtl: windowSeconds });
+    } catch {
+      throw new Error("RATE_LIMIT_BACKEND_ERROR");
+    }
+
+    return { mode: "kv", count: nextCount };
+  });
+}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useId } from "react";
+import React, { useState, useEffect, useId, useCallback } from "react";
 import {
   GraduationCap,
   Mail,
@@ -60,7 +60,7 @@ export function Login({
   // Email format validation (real-time)
   const isEmailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
 
-  const handlePostLogin = async (user: { uid: string; getIdToken: (forceRefresh?: boolean) => Promise<string>; email?: string | null; displayName?: string | null }) => {
+  const handlePostLogin = useCallback(async (user: { uid: string; getIdToken: (forceRefresh?: boolean) => Promise<string>; email?: string | null; displayName?: string | null }) => {
     // Force refresh ID token to get latest claims from server
     try {
       await user.getIdToken(true);
@@ -91,7 +91,29 @@ export function Login({
 
     const check = await checkUserExists(user.uid);
     onLoginSuccess?.(!check.exists, role);
-  };
+  }, [onLoginSuccess]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !awaitingEmailVerification) return;
+    const checkOnReturn = () => {
+      if (document.visibilityState === "hidden") return;
+      void reloadAndCheckEmailVerified()
+        .then(async (res) => {
+          if (res.verified && res.user) {
+            setAwaitingEmailVerification(false);
+            setErrorMessage(null);
+            await handlePostLogin(res.user);
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", checkOnReturn);
+    document.addEventListener("visibilitychange", checkOnReturn);
+    return () => {
+      window.removeEventListener("focus", checkOnReturn);
+      document.removeEventListener("visibilitychange", checkOnReturn);
+    };
+  }, [awaitingEmailVerification, handlePostLogin]);
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -151,7 +173,7 @@ export function Login({
   const handleResendVerificationEmail = async () => {
     if (resendCooldown > 0 || verifyingEmailCheck) return;
     setErrorMessage(null);
-    const sent = await sendVerificationEmail();
+    const sent = await sendVerificationEmail(undefined, "/login");
     if (sent.ok) {
       setResendCooldown(60);
       setVerificationNotice(`لینکی دڵنیایی نێردرا بۆ ${email.trim()}. تکایە Inbox و Spam بپشکنە.`);
