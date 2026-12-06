@@ -324,7 +324,134 @@ async function runTests() {
     assert.equal(adminDelete.status, 200);
   });
 
-  console.log(`\nFirestore Rules Emulator Suite: ${passed}/10 checks passed.`);
+  // 11. teacher_partners: owner teacher & admin read; admin-only writes
+  await runCase("11. teacher_partners allows owner/admin read and restricts writes to admin", async () => {
+    await seedDoc("teacher_partners/partner-1", {
+      userId: str("teacher-1"),
+      status: str("active"),
+      updatedAt: ts("2026-01-01T00:00:00Z"),
+    });
+
+    const teacherToken = makeEmulatorToken({ uid: "teacher-1", email: "teacher1@example.com", role: "teacher" });
+
+    assert.equal((await requestDoc("GET", "teacher_partners/partner-1", teacherToken)).status, 200);
+    assert.equal((await requestDoc("GET", "teacher_partners/partner-1", STUDENT_1_TOKEN)).status, 403);
+    assert.equal((await requestDoc("GET", "teacher_partners/partner-1", null)).status, 403);
+    assert.equal(
+      (await requestDoc("PATCH", "teacher_partners/partner-1", teacherToken, { status: str("suspended") }, ["status"])).status,
+      403
+    );
+    assert.equal((await createDoc("teacher_partners", "partner-2", teacherToken, { userId: str("teacher-1") })).status, 403);
+    assert.equal((await createDoc("teacher_partners", "partner-2", FAKE_ADMIN_TOKEN, { userId: str("teacher-1") })).status, 403);
+
+    assert.equal((await requestDoc("GET", "teacher_partners/partner-1", ADMIN_TOKEN)).status, 200);
+    assert.equal(
+      (await createDoc("teacher_partners", "partner-2", ADMIN_TOKEN, { userId: str("teacher-2"), status: str("active") })).status,
+      200
+    );
+    assert.equal(
+      (await requestDoc("PATCH", "teacher_partners/partner-1", ADMIN_TOKEN, { status: str("paused") }, ["status"])).status,
+      200
+    );
+    assert.equal((await requestDoc("DELETE", "teacher_partners/partner-2", ADMIN_TOKEN)).status, 200);
+  });
+
+  // 12. student_attributions: owner student & admin read; admin-only writes
+  await runCase("12. student_attributions allows owner/admin read and restricts writes to admin", async () => {
+    await seedDoc("student_attributions/student-1", {
+      studentId: str("student-1"),
+      teacherUserId: str("teacher-1"),
+      createdAt: ts("2026-01-01T00:00:00Z"),
+    });
+
+    assert.equal((await requestDoc("GET", "student_attributions/student-1", STUDENT_1_TOKEN)).status, 200);
+    assert.equal((await requestDoc("GET", "student_attributions/student-1", STUDENT_2_TOKEN)).status, 403);
+    assert.equal((await requestDoc("GET", "student_attributions/student-1", null)).status, 403);
+    assert.equal(
+      (await requestDoc("PATCH", "student_attributions/student-1", STUDENT_1_TOKEN, { teacherUserId: str("teacher-2") }, ["teacherUserId"])).status,
+      403
+    );
+    assert.equal((await createDoc("student_attributions", "student-2", STUDENT_2_TOKEN, { studentId: str("student-2") })).status, 403);
+    assert.equal((await createDoc("student_attributions", "student-2", FAKE_ADMIN_TOKEN, { studentId: str("student-2") })).status, 403);
+
+    assert.equal((await requestDoc("GET", "student_attributions/student-1", ADMIN_TOKEN)).status, 200);
+    assert.equal(
+      (await createDoc("student_attributions", "student-2", ADMIN_TOKEN, { studentId: str("student-2"), teacherUserId: str("teacher-1") })).status,
+      200
+    );
+    assert.equal(
+      (await requestDoc("PATCH", "student_attributions/student-1", ADMIN_TOKEN, { teacherUserId: str("teacher-2") }, ["teacherUserId"])).status,
+      200
+    );
+    assert.equal((await requestDoc("DELETE", "student_attributions/student-2", ADMIN_TOKEN)).status, 200);
+  });
+
+  // 13. commission_ledger: owning teacher & admin read; all client writes denied
+  await runCase("13. commission_ledger allows owning teacher/admin read and denies all client writes", async () => {
+    await seedDoc("commission_ledger/entry-1", {
+      teacherUserId: str("teacher-1"),
+      status: str("pending"),
+      createdAt: ts("2026-01-01T00:00:00Z"),
+    });
+
+    const teacherToken = makeEmulatorToken({ uid: "teacher-1", email: "teacher1@example.com", role: "teacher" });
+    const otherTeacherToken = makeEmulatorToken({ uid: "teacher-2", email: "teacher2@example.com", role: "teacher" });
+
+    assert.equal((await requestDoc("GET", "commission_ledger/entry-1", teacherToken)).status, 200);
+    assert.equal((await requestDoc("GET", "commission_ledger/entry-1", otherTeacherToken)).status, 403);
+    assert.equal((await requestDoc("GET", "commission_ledger/entry-1", null)).status, 403);
+    assert.equal(
+      (await requestDoc("PATCH", "commission_ledger/entry-1", teacherToken, { status: str("released") }, ["status"])).status,
+      403
+    );
+    assert.equal((await createDoc("commission_ledger", "entry-2", teacherToken, { teacherUserId: str("teacher-1") })).status, 403);
+
+    assert.equal((await requestDoc("GET", "commission_ledger/entry-1", ADMIN_TOKEN)).status, 200);
+    assert.equal(
+      (await createDoc("commission_ledger", "entry-2", ADMIN_TOKEN, { teacherUserId: str("teacher-1"), status: str("released") })).status,
+      403
+    );
+    assert.equal(
+      (await requestDoc("PATCH", "commission_ledger/entry-1", ADMIN_TOKEN, { status: str("released") }, ["status"])).status,
+      403
+    );
+    assert.equal((await requestDoc("DELETE", "commission_ledger/entry-1", ADMIN_TOKEN)).status, 403);
+  });
+
+  // 14. teacher_payouts: owning teacher & admin read; admin-only writes
+  await runCase("14. teacher_payouts allows owning teacher/admin read and restricts writes to admin", async () => {
+    await seedDoc("teacher_payouts/payout-1", {
+      teacherUserId: str("teacher-1"),
+      status: str("requested"),
+      createdAt: ts("2026-01-01T00:00:00Z"),
+    });
+
+    const teacherToken = makeEmulatorToken({ uid: "teacher-1", email: "teacher1@example.com", role: "teacher" });
+    const otherTeacherToken = makeEmulatorToken({ uid: "teacher-2", email: "teacher2@example.com", role: "teacher" });
+
+    assert.equal((await requestDoc("GET", "teacher_payouts/payout-1", teacherToken)).status, 200);
+    assert.equal((await requestDoc("GET", "teacher_payouts/payout-1", otherTeacherToken)).status, 403);
+    assert.equal((await requestDoc("GET", "teacher_payouts/payout-1", null)).status, 403);
+    assert.equal(
+      (await requestDoc("PATCH", "teacher_payouts/payout-1", teacherToken, { status: str("paid") }, ["status"])).status,
+      403
+    );
+    assert.equal((await createDoc("teacher_payouts", "payout-2", teacherToken, { teacherUserId: str("teacher-1") })).status, 403);
+    assert.equal((await createDoc("teacher_payouts", "payout-2", FAKE_ADMIN_TOKEN, { teacherUserId: str("teacher-1") })).status, 403);
+
+    assert.equal((await requestDoc("GET", "teacher_payouts/payout-1", ADMIN_TOKEN)).status, 200);
+    assert.equal(
+      (await createDoc("teacher_payouts", "payout-2", ADMIN_TOKEN, { teacherUserId: str("teacher-2"), status: str("requested") })).status,
+      200
+    );
+    assert.equal(
+      (await requestDoc("PATCH", "teacher_payouts/payout-1", ADMIN_TOKEN, { status: str("paid") }, ["status"])).status,
+      200
+    );
+    assert.equal((await requestDoc("DELETE", "teacher_payouts/payout-2", ADMIN_TOKEN)).status, 200);
+  });
+
+  console.log(`\nFirestore Rules Emulator Suite: ${passed}/14 checks passed.`);
 }
 
 runTests().catch((err) => {
