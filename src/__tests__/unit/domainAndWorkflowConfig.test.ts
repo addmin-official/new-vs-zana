@@ -94,6 +94,46 @@ describe("ZANA Domain Configuration & Gated Workflow Verification", () => {
     );
   });
 
+  it("publishes all eight ZANA commit statuses against PR head SHA on pull_request and github.sha otherwise", () => {
+    const ciYml = fs.readFileSync(path.join(process.cwd(), ".github/workflows/ci.yml"), "utf8");
+    const reportStatusMatch = ciYml.match(/\n  report-status:\n([\s\S]*)$/);
+    expect(reportStatusMatch).not.toBeNull();
+    const reportStatusJob = reportStatusMatch ? reportStatusMatch[1] : "";
+
+    expect(reportStatusJob).toContain(
+      "TARGET_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
+    );
+    expect(reportStatusJob).toContain('SHA="$TARGET_SHA"');
+    expect(reportStatusJob).toContain('"/repos/${REPO}/statuses/${SHA}"');
+    expect(reportStatusJob).not.toContain('SHA="${{ github.sha }}"');
+
+    for (const ctx of [
+      "ZANA/validate",
+      "ZANA/build",
+      "ZANA/wrangler-dry-run",
+      "ZANA/deploy",
+      "ZANA/verify",
+      "ZANA/smoke",
+      "ZANA/security",
+      "ZANA/release",
+    ]) {
+      expect(reportStatusJob).toContain(`post_status "${ctx}"`);
+    }
+
+    const resolveStatusSha = (eventName: string, prHeadSha: string | undefined, githubSha: string) =>
+      eventName === "pull_request" && prHeadSha ? prHeadSha : githubSha;
+
+    expect(resolveStatusSha("pull_request", "e009b8e010000972e79190708b8e8218e597add3", "968a2738c75fea0166036bc7cdfe55a0e680be99")).toBe(
+      "e009b8e010000972e79190708b8e8218e597add3"
+    );
+    expect(resolveStatusSha("push", undefined, "e009b8e010000972e79190708b8e8218e597add3")).toBe(
+      "e009b8e010000972e79190708b8e8218e597add3"
+    );
+    expect(resolveStatusSha("workflow_dispatch", undefined, "260cf4c930ddc813e10154fa397278dc0d19070a")).toBe(
+      "260cf4c930ddc813e10154fa397278dc0d19070a"
+    );
+  });
+
   it("keeps deploy-worker strictly code-only with zero remote D1 migrations or secret mutations", () => {
     const ciYml = fs.readFileSync(path.join(process.cwd(), ".github/workflows/ci.yml"), "utf8");
     const deployMatch = ciYml.match(/\n  deploy-worker:\n([\s\S]*?)\n  verify-worker:/);
