@@ -69,7 +69,33 @@ requireMatch(workflow, /Generate Release Tag & Metadata/, 'Release metadata gate
 requireMatch(workflow, /workflow_dispatch:/, 'Manual workflow_dispatch trigger is required for controlled deployment.');
 requireMatch(workflow, /confirm_deploy\s*==\s*'DEPLOY'/, 'Production deployment must require explicit DEPLOY confirmation.');
 requireMatch(workflow, /confirm_deploy:[\s\S]{0,200}?type:\s*choice[\s\S]{0,160}?- "DEPLOY"/, 'confirm_deploy workflow_dispatch input must provide explicit DEPLOY choice option.');
-requireMatch(workflow, /needs:\s*\[validate,\s*build,\s*wrangler-dry-run,\s*security-checks\]/, 'Production deploy job must depend on validate, build, dry-run, and security checks.');
+const deployWorkerBlockMatch = workflow.match(/^  deploy-worker:\r?\n([\s\S]*?)(?=^  [a-zA-Z0-9_-]+:|(?![\s\S]))/m);
+if (!deployWorkerBlockMatch) {
+  failures.push('Production deploy job deploy-worker is missing from CI workflow.');
+} else {
+  const deployBlock = deployWorkerBlockMatch[1];
+  const inlineNeeds = deployBlock.match(/^\s{4}needs:\s*\[([^\]]*)\]/m);
+  const blockNeeds = deployBlock.match(/^\s{4}needs:\s*\r?\n((?:\s{6}-\s+[^\r\n]+\r?\n?)+)/m);
+  let deployNeeds = [];
+  if (inlineNeeds) {
+    deployNeeds = inlineNeeds[1].split(',').map((s) => s.trim()).filter(Boolean);
+  } else if (blockNeeds) {
+    deployNeeds = blockNeeds[1]
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\s*-\s*/, '').trim())
+      .filter(Boolean);
+  } else {
+    failures.push('Production deploy job deploy-worker must declare a needs list.');
+  }
+
+  const requiredDeployNeeds = ['validate', 'build', 'wrangler-dry-run', 'security-checks', 'firestore-rules'];
+  const missingDeployNeeds = requiredDeployNeeds.filter((dep) => !deployNeeds.includes(dep));
+  if (missingDeployNeeds.length > 0) {
+    failures.push(
+      `Production deploy job deploy-worker is missing required dependencies: ${missingDeployNeeds.join(', ')}.`
+    );
+  }
+}
 requireMatch(workflow, /wrangler-dry-run:[\s\S]{0,250}?github\.event_name\s*==\s*'workflow_dispatch'\s*&&\s*github\.ref\s*==\s*'refs\/heads\/main'/, 'wrangler-dry-run must also run on main workflow_dispatch runs.');
 requireMatch(workflow, /report-status:[\s\S]{0,220}?release/, 'report-status must include release in needs.');
 requireMatch(workflow, /verify-worker:[\s\S]{0,200}?workflow_dispatch[\s\S]{0,160}?confirm_deploy\s*==\s*'DEPLOY'/, 'verify-worker must be gated on workflow_dispatch + DEPLOY.');

@@ -5,6 +5,11 @@ export interface VerifiedTokenClaims {
   name?: string;
   phone_number?: string;
   role?: string;
+  firebase?: {
+    sign_in_provider?: string;
+    identities?: Record<string, unknown>;
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
   aud: string;
   iss: string;
@@ -113,6 +118,10 @@ export async function verifyFirebaseIdToken(
       phone_number: typeof payload.phone_number === "string" ? payload.phone_number : undefined,
       role: typeof payload.role === "string" ? payload.role : undefined,
       admin: payload.admin === true,
+      firebase:
+        payload.firebase && typeof payload.firebase === "object"
+          ? (payload.firebase as { sign_in_provider?: string; identities?: Record<string, unknown>; [key: string]: unknown })
+          : undefined,
       aud: String(payload.aud),
       iss: String(payload.iss),
       exp: payload.exp as number,
@@ -176,6 +185,10 @@ async function verifySignature(
     phone_number: typeof payload.phone_number === "string" ? payload.phone_number : undefined,
     role: typeof payload.role === "string" ? payload.role : undefined,
     admin: payload.admin === true,
+    firebase:
+      payload.firebase && typeof payload.firebase === "object"
+        ? (payload.firebase as { sign_in_provider?: string; identities?: Record<string, unknown>; [key: string]: unknown })
+        : undefined,
     aud: String(payload.aud),
     iss: String(payload.iss),
     exp: Number(payload.exp),

@@ -117,5 +117,8 @@
       "tag": "v1",
       "new_sqlite_classes": ["AdminCommandDO"]
     }
-  ]
+  ],
+  "triggers": {
+    "crons": ["0 * * * *"]
+  }
 }

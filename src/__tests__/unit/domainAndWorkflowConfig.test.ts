@@ -77,8 +77,27 @@ describe("ZANA Domain Configuration & Gated Workflow Verification", () => {
     expect(ciYml).toMatch(
       /wrangler-dry-run:\s*\n\s*name: Cloudflare Worker Dry-Run\s*\n\s*needs: build\s*\n\s*if: \(github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'\) \|\| github\.event_name == 'pull_request' \|\| \(github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main'\)/
     );
+    const extractJobNeeds = (jobName: string): string[] => {
+      const jobMatch = ciYml.match(new RegExp(`^  ${jobName}:\\r?\\n([\\s\\S]*?)(?=^  [a-zA-Z0-9_-]+:|(?![\\s\\S]))`, "m"));
+      expect(jobMatch, `Missing ${jobName} job in ci.yml`).not.toBeNull();
+      const jobBlock = jobMatch![1];
+      const inlineMatch = jobBlock.match(/^\s{4}needs:\s*\[([^\]]*)\]/m);
+      if (inlineMatch) {
+        return inlineMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
+      }
+      const blockMatch = jobBlock.match(/^\s{4}needs:\s*\r?\n((?:\s{6}-\s+[^\r\n]+\r?\n?)+)/m);
+      expect(blockMatch, `Missing needs declaration on ${jobName}`).not.toBeNull();
+      return blockMatch![1]
+        .split(/\r?\n/)
+        .map((line) => line.replace(/^\s*-\s*/, "").trim())
+        .filter(Boolean);
+    };
+
     expect(ciYml).toMatch(
-      /deploy-worker:\s*\n\s*name: Deploy Cloudflare Worker\s*\n\s*needs: \[validate, build, wrangler-dry-run, security-checks\]\s*\n\s*if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main' && github\.event\.inputs\.confirm_deploy == 'DEPLOY'/
+      /deploy-worker:\s*\n\s*name: Deploy Cloudflare Worker\s*\n\s*needs:[\s\S]{0,200}?if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main' && github\.event\.inputs\.confirm_deploy == 'DEPLOY'/
+    );
+    expect(extractJobNeeds("deploy-worker")).toEqual(
+      expect.arrayContaining(["validate", "build", "wrangler-dry-run", "security-checks", "firestore-rules"])
     );
     expect(ciYml).toMatch(
       /verify-worker:[\s\S]{0,200}if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main' && github\.event\.inputs\.confirm_deploy == 'DEPLOY'/
@@ -89,8 +108,18 @@ describe("ZANA Domain Configuration & Gated Workflow Verification", () => {
     expect(ciYml).toMatch(
       /release:[\s\S]{0,250}if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main' && github\.event\.inputs\.confirm_deploy == 'DEPLOY'/
     );
-    expect(ciYml).toMatch(
-      /report-status:\s*\n\s*name: Report Pipeline Status\s*\n\s*needs: \[validate, build, wrangler-dry-run, deploy-worker, verify-worker, smoke-tests, security-checks, release\]/
+    expect(extractJobNeeds("report-status")).toEqual(
+      expect.arrayContaining([
+        "validate",
+        "build",
+        "wrangler-dry-run",
+        "deploy-worker",
+        "verify-worker",
+        "smoke-tests",
+        "security-checks",
+        "firestore-rules",
+        "release",
+      ])
     );
   });
 

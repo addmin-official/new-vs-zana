@@ -30,6 +30,8 @@ import { onboardStudent } from "../services/subscriptionService.ts";
 import { createUserDocumentIfMissing } from "../auth/userProfileService.ts";
 import { initializeTrial } from "../auth/trialService.ts";
 import { StudentGrade, AcademicStream } from "../features/student/studentTypes.ts";
+import { getPendingReferralCode, clearPendingReferralCode } from "../utils/referralStorage.ts";
+import { attributeStudentApi } from "../services/partnershipService.ts";
 
 export interface RegisterSuccessData {
   name: string;
@@ -73,6 +75,7 @@ export function Register({
   const [selectedGrade, setSelectedGrade] = useState<StudentGrade>("12");
   const [selectedStream, setSelectedStream] = useState<AcademicStream>("scientific");
   const [schoolName, setSchoolName] = useState("");
+  const [referralCode, setReferralCode] = useState(() => getPendingReferralCode() || "");
 
   // Step 3: Welcome Tour slide index (0, 1, 2)
   const [tourSlideIndex, setTourSlideIndex] = useState(0);
@@ -174,7 +177,7 @@ export function Register({
       const user = await registerWithEmail(trimmedEmail, password, trimmedName);
       setCreatedUid(user.uid);
       if (user.email && user.emailVerified === false) {
-        const sent = await sendVerificationEmail(user);
+        const sent = await sendVerificationEmail(user, "/register");
         setAwaitingEmailVerification(true);
         setResendCooldown(60);
         setVerificationNotice(
@@ -197,7 +200,7 @@ export function Register({
   const handleResendVerificationEmail = async () => {
     if (resendCooldown > 0 || verifyingEmailCheck) return;
     setErrorMessage(null);
-    const sent = await sendVerificationEmail();
+    const sent = await sendVerificationEmail(undefined, "/register");
     if (sent.ok) {
       setResendCooldown(60);
       setVerificationNotice(`لینکی نوێی دڵنیایی نێردرا بۆ ${email.trim()}. تکایە Inbox و Spam بپشکنە.`);
@@ -315,6 +318,15 @@ export function Register({
         setErrorMessage(onboardResult.detail || onboardResult.error || "کێشەیەک لە پاشەکەوتکردنی زانیارییەکان ڕوویدا.");
         setLoading(false);
         return;
+      }
+
+      if (referralCode.trim()) {
+        try {
+          await attributeStudentApi(referralCode.trim(), "registration");
+          clearPendingReferralCode();
+        } catch (refErr) {
+          console.warn("[Register] Referral attribution notice:", refErr);
+        }
       }
 
       onRegisterSuccess?.({
@@ -788,6 +800,22 @@ export function Register({
                 />
                 <School className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
               </div>
+            </div>
+
+            {/* Optional Teacher Referral Code */}
+            <div className="space-y-1.5">
+              <label htmlFor="register-referral-code" className="block text-xs font-bold text-slate-300">
+                کۆدی بانگهێشتی مامۆستا (ئارەزوومەندانە)
+              </label>
+              <input
+                id="register-referral-code"
+                type="text"
+                value={referralCode}
+                onChange={(e) => setReferralCode(e.target.value.toUpperCase())}
+                placeholder="نموونە: ZANA-XXXXX"
+                dir="ltr"
+                className="w-full bg-slate-800/80 border border-slate-700 focus:border-indigo-500 focus:ring-3 focus:ring-indigo-500/30 text-white rounded-xl px-4 py-3 text-sm font-mono placeholder:text-slate-500 transition-all min-h-[48px] touch-manipulation"
+              />
             </div>
 
 

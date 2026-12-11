@@ -35,6 +35,7 @@ export type NavItemKey =
   | "report"
   | "profile"
   | "settings"
+  | "partner"
   | "admin";
 
 export interface NavItem {

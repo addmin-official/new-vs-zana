@@ -17,6 +17,11 @@ import {
   PhoneAuthProvider,
   linkWithCredential,
   signInWithCustomToken,
+  checkActionCode,
+  applyActionCode,
+  reload,
+  type ActionCodeInfo,
+  type ActionCodeSettings,
 } from "firebase/auth";
 import { getFirebaseAuth } from "./firebase.ts";
 import { verifyFirebaseIdToken, VerifiedTokenClaims } from "../server/auth/tokenVerification.ts";
@@ -57,6 +62,9 @@ export const FIREBASE_ERRORS_KU: Record<string, string> = {
   "auth/unauthorized-domain": "ئەم دۆمەینە لە کۆنسۆڵی فایەربەیس مۆڵەتی پێنەدراوە (Unauthorized Domain).",
   "auth/internal-error": "هەڵەی ناوخۆیی لە خزمەتگوزاری فایەربەیس ڕوویدا.",
   "auth/requires-recent-login": "تکایە سەرلەنوێ بچۆ ژوورەوە بۆ جێبەجێکردنی ئەم داواکارییە.",
+  "auth/expired-action-code": "کاتی لینکی پشتڕاستکردنەوە بەسەرچووە. تکایە داوای لینکێکی نوێ بکە.",
+  "auth/invalid-action-code": "لینکی پشتڕاستکردنەوە نادروستە یان پێشتر بەکارهێنراوە. تکایە داوای لینکێکی نوێ بکە.",
+  "auth/user-token-expired": "دانیشتنەکەت بەسەرچووە. تکایە دووبارە بچۆ ژوورەوە.",
 };
 
 export function getErrorMessage(err: unknown): string {
@@ -130,6 +138,12 @@ export function getErrorMessage(err: unknown): string {
   }
   if (code === "auth/popup-blocked" || rawMessage.includes("popup-blocked")) {
     return "پەنجەرەی پۆپ-ئەپ بەربەست کراوە. تکایە ڕێگە بە پەنجەرەکە بدە.";
+  }
+  if (code === "auth/expired-action-code" || rawMessage.includes("expired-action-code")) {
+    return FIREBASE_ERRORS_KU["auth/expired-action-code"];
+  }
+  if (code === "auth/invalid-action-code" || rawMessage.includes("invalid-action-code")) {
+    return FIREBASE_ERRORS_KU["auth/invalid-action-code"];
   }
 
   if (code && FIREBASE_ERRORS_KU[code]) {
@@ -242,11 +256,139 @@ export async function registerWithEmail(
   return cred.user;
 }
 
+const ALLOWED_ACTION_HOST_PATTERNS = [
+  /^zana-ai\.tech$/i,
+  /^app\.zana-ai\.tech$/i,
+  /^www\.zana-ai\.tech$/i,
+  /^zana\.idggov\.tech$/i,
+  /\.workers\.dev$/i,
+  /^localhost$/i,
+  /^127\.0\.0\.1$/i,
+];
+
+function isAllowedActionOrigin(candidate: string): boolean {
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    if (parsed.protocol === "http:" && parsed.hostname !== "localhost" && parsed.hostname !== "127.0.0.1") {
+      return false;
+    }
+    return ALLOWED_ACTION_HOST_PATTERNS.some((pattern) => pattern.test(parsed.hostname));
+  } catch {
+    return false;
+  }
+}
+
+export async function waitForAuthReady(): Promise<User | null> {
+  const auth = getFirebaseAuth();
+  if (!auth) return getCurrentUser();
+  try {
+    if (typeof (auth as unknown as { authStateReady?: () => Promise<void> }).authStateReady === "function") {
+      await (auth as unknown as { authStateReady: () => Promise<void> }).authStateReady();
+    }
+  } catch {
+    // Fall through to currentUser check
+  }
+  return auth.currentUser;
+}
+
+export function buildEmailVerificationActionCodeSettings(originOverride?: string): ActionCodeSettings {
+  const defaultOrigin = "https://zana-ai.tech";
+  let origin = defaultOrigin;
+  if (originOverride && isAllowedActionOrigin(originOverride.trim())) {
+    const parsed = new URL(originOverride.trim());
+    origin = /^www\.zana-ai\.tech$/i.test(parsed.hostname) ? defaultOrigin : parsed.origin;
+  } else if (typeof window !== "undefined" && window.location?.origin && isAllowedActionOrigin(window.location.origin)) {
+    const parsed = new URL(window.location.origin);
+    origin = /^www\.zana-ai\.tech$/i.test(parsed.hostname) ? defaultOrigin : parsed.origin;
+  }
+
+  return {
+    url: `${origin}/auth/action`,
+    handleCodeInApp: true,
+  };
+}
+
+function validateOobCode(oobCode: string): string {
+  const cleanCode = oobCode.trim();
+  if (!cleanCode || cleanCode.length < 4 || cleanCode.length > 1024 || /[\s<>]/.test(cleanCode)) {
+    const err = new Error("Invalid action code") as Error & { code: string };
+    err.code = "auth/invalid-action-code";
+    throw err;
+  }
+  return cleanCode;
+}
+
+export async function inspectEmailActionCode(oobCode: string): Promise<ActionCodeInfo> {
+  const auth = getFirebaseAuth();
+  if (!auth) {
+    throw new Error("سێرڤەری Firebase پەیوەست نییە. تکایە دووبارە هەوڵ بدەرەوە.");
+  }
+  const cleanCode = validateOobCode(oobCode);
+  return checkActionCode(auth, cleanCode);
+}
+
+export async function verifyEmailActionCode(
+  oobCode: string
+): Promise<{ status: "verified" | "already-verified" }> {
+  const auth = getFirebaseAuth();
+  if (!auth) {
+    throw new Error("سێرڤەری Firebase پەیوەست نییە. تکایە دووبارە هەوڵ بدەرەوە.");
+  }
+  const cleanCode = validateOobCode(oobCode);
+  await waitForAuthReady();
+
+  try {
+    await applyActionCode(auth, cleanCode);
+    if (auth.currentUser) {
+      await reload(auth.currentUser);
+      setLocalAuthUser(auth.currentUser);
+      notifyAuthListeners(auth.currentUser);
+    }
+    return { status: "verified" };
+  } catch (err: unknown) {
+    const code = typeof err === "object" && err !== null && "code" in err
+      ? String((err as { code: unknown }).code)
+      : "";
+    if (
+      (code === "auth/invalid-action-code" || code === "auth/expired-action-code") &&
+      auth.currentUser
+    ) {
+      try {
+        await reload(auth.currentUser);
+        if (auth.currentUser.emailVerified) {
+          setLocalAuthUser(auth.currentUser);
+          notifyAuthListeners(auth.currentUser);
+          return { status: "already-verified" };
+        }
+      } catch {
+        // Fall through
+      }
+    }
+    throw err;
+  }
+}
+
+export async function refreshCurrentUserEmailVerification(uid?: string): Promise<boolean> {
+  const user = await waitForAuthReady();
+  const auth = getFirebaseAuth();
+  const activeUser = auth?.currentUser || user;
+  if (!activeUser) return false;
+  if (uid && activeUser.uid !== uid) return false;
+  await reload(activeUser);
+  setLocalAuthUser(activeUser);
+  notifyAuthListeners(activeUser);
+  return Boolean(activeUser.emailVerified);
+}
+
 /**
  * Send Firebase email verification link to the current or specified user.
+ * Prefers ZANA's backend Resend + Identity Toolkit endpoint (scanner-safe /auth/action link),
+ * falling back to Firebase client sendEmailVerification when backend email provider is not configured (503).
  */
 export async function sendVerificationEmail(
-  targetUser?: User | null
+  targetUser?: User | null,
+  returnTo?: "/register" | "/login"
 ): Promise<{ ok: boolean; error?: string }> {
   const auth = getFirebaseAuth();
   const user = targetUser ?? auth?.currentUser ?? null;
@@ -256,8 +398,62 @@ export async function sendVerificationEmail(
   if (user.emailVerified) {
     return { ok: true };
   }
+
+  if (typeof window !== "undefined" && typeof fetch === "function" && typeof user.getIdToken === "function") {
+    const currentPath = window.location?.pathname?.replace(/\/+$/, "");
+    const resolvedReturnTo =
+      returnTo || (currentPath === "/register" || currentPath === "/login" ? currentPath : undefined);
+    try {
+      const idToken = await user.getIdToken();
+      if (idToken) {
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timeoutId = controller ? setTimeout(() => controller.abort(), 8000) : null;
+        let res: Response;
+        try {
+          res = await fetch("/api/auth/email/send-verification", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              origin: window.location?.origin,
+              displayName: user.displayName || undefined,
+              returnTo: resolvedReturnTo,
+            }),
+            signal: controller?.signal,
+          });
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+        }
+
+        if (res.ok) {
+          return { ok: true };
+        }
+
+        const payload = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          detail?: string;
+        };
+
+        if (res.status === 429 || payload.error === "TOO_MANY_REQUESTS") {
+          return { ok: false, error: payload.detail || "تکایە کەمێک چاوەڕێ بکە پێش دووبارە ناردنەوە." };
+        }
+
+        if (res.status !== 503 && payload.error !== "EMAIL_PROVIDER_NOT_CONFIGURED") {
+          return {
+            ok: false,
+            error: payload.detail || "ناردنی ئیمەیڵی پشتڕاستکردنەوە سەرکەوتوو نەبوو. تکایە دووبارە هەوڵ بدەرەوە.",
+          };
+        }
+      }
+    } catch {
+      // Fall through to Firebase client fallback
+    }
+  }
+
   try {
-    await sendEmailVerification(user);
+    await sendEmailVerification(user, buildEmailVerificationActionCodeSettings());
     return { ok: true };
   } catch (err: unknown) {
     return { ok: false, error: getErrorMessage(err) };
