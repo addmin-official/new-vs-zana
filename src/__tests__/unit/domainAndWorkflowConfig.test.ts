@@ -94,6 +94,81 @@ describe("ZANA Domain Configuration & Gated Workflow Verification", () => {
     );
   });
 
+  it("publishes all eight ZANA commit statuses against PR head SHA on pull_request and github.sha otherwise", () => {
+    const ciYml = fs.readFileSync(path.join(process.cwd(), ".github/workflows/ci.yml"), "utf8");
+    const reportStatusMatch = ciYml.match(/\n  report-status:\n([\s\S]*)$/);
+    expect(reportStatusMatch).not.toBeNull();
+    const reportStatusJob = reportStatusMatch ? reportStatusMatch[1] : "";
+
+    expect(reportStatusJob).toContain(
+      "TARGET_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
+    );
+    expect(reportStatusJob).toContain('SHA="$TARGET_SHA"');
+    expect(reportStatusJob).toContain('"/repos/${REPO}/statuses/${SHA}"');
+    expect(reportStatusJob).not.toContain('SHA="${{ github.sha }}"');
+
+    for (const ctx of [
+      "ZANA/validate",
+      "ZANA/build",
+      "ZANA/wrangler-dry-run",
+      "ZANA/deploy",
+      "ZANA/verify",
+      "ZANA/smoke",
+      "ZANA/security",
+      "ZANA/release",
+    ]) {
+      expect(reportStatusJob).toContain(`post_status "${ctx}"`);
+    }
+
+    const resolveStatusSha = (eventName: string, prHeadSha: string | undefined, githubSha: string) =>
+      eventName === "pull_request" && prHeadSha ? prHeadSha : githubSha;
+
+    expect(resolveStatusSha("pull_request", "e009b8e010000972e79190708b8e8218e597add3", "968a2738c75fea0166036bc7cdfe55a0e680be99")).toBe(
+      "e009b8e010000972e79190708b8e8218e597add3"
+    );
+    expect(resolveStatusSha("push", undefined, "e009b8e010000972e79190708b8e8218e597add3")).toBe(
+      "e009b8e010000972e79190708b8e8218e597add3"
+    );
+    expect(resolveStatusSha("workflow_dispatch", undefined, "260cf4c930ddc813e10154fa397278dc0d19070a")).toBe(
+      "260cf4c930ddc813e10154fa397278dc0d19070a"
+    );
+  });
+
+  it("isolates CI concurrency per event and ref while serializing deploy-worker", () => {
+    const ciYml = fs.readFileSync(path.join(process.cwd(), ".github/workflows/ci.yml"), "utf8");
+    const topConcurrencyMatch = ciYml.match(/\nconcurrency:\n([\s\S]*?)\npermissions:/);
+    expect(topConcurrencyMatch).not.toBeNull();
+    const topConcurrency = topConcurrencyMatch ? topConcurrencyMatch[1] : "";
+    expect(topConcurrency).toContain("github.event_name");
+    expect(topConcurrency).toContain("github.event.pull_request.number");
+    expect(topConcurrency).toContain("github.ref");
+    expect(topConcurrency).toContain("cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}");
+
+    const deployMatch = ciYml.match(/\n  deploy-worker:\n([\s\S]*?)\n  verify-worker:/);
+    expect(deployMatch).not.toBeNull();
+    const deployJob = deployMatch ? deployMatch[1] : "";
+    expect(deployJob).toMatch(/concurrency:\s*\n\s*group:\s*production-deployment\s*\n\s*cancel-in-progress:\s*false/);
+  });
+
+  it("hardens critical-change-policy.yml for renames, fail-closed API checks, timeouts, and untrusted-code isolation", () => {
+    const policyYml = fs.readFileSync(path.join(process.cwd(), ".github/workflows/critical-change-policy.yml"), "utf8");
+    expect(policyYml).toContain("pull_request_target:");
+    expect(policyYml).not.toContain("actions/checkout");
+    expect(policyYml).toContain("timeout-minutes: 5");
+    expect(policyYml).toMatch(/concurrency:\s*\n\s*group:\s*\$\{\{\s*github\.workflow\s*\}\}-\$\{\{\s*github\.event\.pull_request\.number\s*\}\}\s*\n\s*cancel-in-progress:\s*true/);
+    expect(policyYml).toContain("file.previous_filename");
+    expect(policyYml).toContain("MAX_PR_FILES = 3000");
+    expect(policyYml).toContain("files.length !== reportedChangedFiles");
+    expect(policyYml).toContain("core.summary");
+    expect(policyYml).toContain("finalization-approved");
+    expect(policyYml).toContain("const AUTHORIZED_APPROVAL_ACTOR = 'addmin-official'");
+    expect(policyYml).not.toContain("@addmin-official");
+    expect(policyYml).toContain("github.rest.issues.listEvents");
+    expect(policyYml).toContain("context.payload.sender?.login");
+    expect(policyYml).toContain("context.actor");
+    expect(policyYml).toContain("approved && !actorAuthorized");
+  });
+
   it("keeps deploy-worker strictly code-only with zero remote D1 migrations or secret mutations", () => {
     const ciYml = fs.readFileSync(path.join(process.cwd(), ".github/workflows/ci.yml"), "utf8");
     const deployMatch = ciYml.match(/\n  deploy-worker:\n([\s\S]*?)\n  verify-worker:/);
