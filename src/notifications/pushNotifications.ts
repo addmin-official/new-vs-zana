@@ -14,6 +14,8 @@ import { doc, getDoc, setDoc } from "firebase/firestore";
 import { getClientToken } from "../services/authService.ts";
 import { fetchWithFallback, parseResponseJson } from "../lib/apiClient.ts";
 
+let foregroundMessageHandlerAttached = false;
+
 export interface PushNotificationPreferences {
   userId: string;
   enabled: boolean;
@@ -212,7 +214,7 @@ export async function requestFCMNotificationPermission(
 
     const app = getFirebaseApp();
     if (!app) {
-      return { granted: true };
+      return { granted: false, error: "FIREBASE_NOT_CONFIGURED" };
     }
 
     const configuredVapidKey =
@@ -226,12 +228,28 @@ export async function requestFCMNotificationPermission(
       "/firebase-cloud-messaging-push-scope/firebase-messaging-sw.js",
       { scope: "/firebase-cloud-messaging-push-scope/" }
     );
-    const { getMessaging, getToken } = await import("firebase/messaging");
+    const { getMessaging, getToken, onMessage } = await import("firebase/messaging");
     const messaging = getMessaging(app);
     const token = await getToken(messaging, {
       vapidKey: configuredVapidKey,
       serviceWorkerRegistration: registration,
     });
+    if (!foregroundMessageHandlerAttached) {
+      onMessage(messaging, (payload) => {
+        if (Notification.permission !== "granted") return;
+        const title = payload.data?.title || "زانا";
+        const body = payload.data?.body || "ئاگادارییەکی نوێت هەیە.";
+        void registration.showNotification(title, {
+          body,
+          icon: "/icons/icon-192x192.png",
+          badge: "/icons/icon-192x192.png",
+          tag: payload.data?.tag || "zana-notification",
+          data: { url: payload.data?.url || "/" },
+          renotify: false,
+        });
+      });
+      foregroundMessageHandlerAttached = true;
+    }
     if (!token) {
       return { granted: false, error: "FCM_TOKEN_NOT_CREATED" };
     }
@@ -277,3 +295,42 @@ export const PUSH_MESSAGES = {
   WEEKLY_SUMMARY: (completedConceptsCount: number) =>
     `هەفتەی تەواو بوو — ${completedConceptsCount} بابەتت فێربوویت! 🌟`,
 };
+
+
+/**
+ * Revoke the server-side device subscription and clear the local FCM token.
+ * Returns false when the server could not confirm revocation.
+ */
+export async function revokePushNotifications(userId: string): Promise<boolean> {
+  const prefs = await getPushPreferences(userId);
+  const token = prefs.fcmToken;
+  if (!token) {
+    await updatePushPreferences(userId, { enabled: false, fcmToken: null });
+    return true;
+  }
+
+  try {
+    const authToken = await getClientToken();
+    if (!authToken) return false;
+    const response = await fetchWithFallback("/api/notifications/push/register", {
+      method: "DELETE",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({ token }),
+    });
+    const result = await parseResponseJson<{ ok: boolean }>(response);
+    if (!response.ok || !result?.ok) return false;
+
+    const app = getFirebaseApp();
+    if (app) {
+      const { getMessaging, deleteToken } = await import("firebase/messaging");
+      await deleteToken(getMessaging(app)).catch(() => false);
+    }
+    await updatePushPreferences(userId, { enabled: false, fcmToken: null });
+    return true;
+  } catch {
+    return false;
+  }
+}
