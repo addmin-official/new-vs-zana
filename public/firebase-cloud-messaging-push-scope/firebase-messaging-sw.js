@@ -16,9 +16,9 @@ firebase.initializeApp({
 const messaging = firebase.messaging();
 
 messaging.onBackgroundMessage((payload) => {
-  const title = payload.notification?.title || "زانا";
+  const title = payload.data?.title || payload.notification?.title || "زانا";
   const options = {
-    body: payload.notification?.body || "ئاگادارییەکی نوێت هەیە.",
+    body: payload.data?.body || payload.notification?.body || "ئاگادارییەکی نوێت هەیە.",
     icon: "/icons/icon-192x192.png",
     badge: "/icons/icon-192x192.png",
     tag: payload.data?.tag || "zana-notification",
