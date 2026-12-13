@@ -14,7 +14,7 @@ function hasSqlite3(): boolean {
   }
 }
 
-describe("PATCH 006 — Real SQLite D1 Migration & Trigger Verification (0001-0012)", () => {
+describe("PATCH 006 — Real SQLite D1 Migration & Trigger Verification (0001-0013)", () => {
   test("Applies all 13 migrations sequentially and enforces constraints & immutability triggers", { skip: !hasSqlite3() }, () => {
     const tmpDb = path.join(os.tmpdir(), `zana_mig_verify_${Date.now()}_${Math.random().toString(36).slice(2)}.sqlite`);
     const migrationsDir = path.resolve("migrations");
