@@ -44,6 +44,7 @@ export interface NotificationPreferences {
   weakConceptEnabled: boolean;
   assessmentEnabled: boolean;
   systemEnabled: boolean;
+  marketingEnabled: boolean;
   updatedAt: number;
 }
 
@@ -61,6 +62,7 @@ export const DEFAULT_NOTIFICATION_PREFERENCES = (studentId: string): Notificatio
   weakConceptEnabled: true,
   assessmentEnabled: true,
   systemEnabled: true,
+  marketingEnabled: false,
   updatedAt: Date.now(),
 });
 
