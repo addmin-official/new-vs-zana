@@ -11,6 +11,8 @@
 import { getFirebaseApp } from "../services/firebase.ts";
 import { getFirestoreDb } from "../services/firebase.ts";
 import { doc, getDoc, setDoc } from "firebase/firestore";
+import { getClientToken } from "../services/authService.ts";
+import { fetchWithFallback, parseResponseJson } from "../lib/apiClient.ts";
 
 export interface PushNotificationPreferences {
   userId: string;
@@ -213,13 +215,43 @@ export async function requestFCMNotificationPermission(
       return { granted: true };
     }
 
+    const configuredVapidKey =
+      vapidKey ||
+      (import.meta as unknown as { env?: { VITE_FIREBASE_VAPID_KEY?: string } })?.env?.VITE_FIREBASE_VAPID_KEY;
+    if (!configuredVapidKey) {
+      return { granted: false, error: "VAPID_PUBLIC_KEY_NOT_CONFIGURED" };
+    }
+
+    const registration = await navigator.serviceWorker.register(
+      "/firebase-cloud-messaging-push-scope/firebase-messaging-sw.js",
+      { scope: "/firebase-cloud-messaging-push-scope/" }
+    );
     const { getMessaging, getToken } = await import("firebase/messaging");
     const messaging = getMessaging(app);
-
-    // Get registration token
     const token = await getToken(messaging, {
-      vapidKey: vapidKey || (import.meta as unknown as { env?: { VITE_FIREBASE_VAPID_KEY?: string } })?.env?.VITE_FIREBASE_VAPID_KEY,
+      vapidKey: configuredVapidKey,
+      serviceWorkerRegistration: registration,
     });
+    if (!token) {
+      return { granted: false, error: "FCM_TOKEN_NOT_CREATED" };
+    }
+
+    const authToken = await getClientToken();
+    if (!authToken) {
+      return { granted: false, error: "AUTHENTICATION_REQUIRED" };
+    }
+    const response = await fetchWithFallback("/api/notifications/push/register", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({ token, userAgent: navigator.userAgent }),
+    });
+    const result = await parseResponseJson<{ ok: boolean; error?: string }>(response);
+    if (!response.ok || !result?.ok) {
+      return { granted: false, error: result?.error || "PUSH_REGISTRATION_FAILED" };
+    }
 
     await updatePushPreferences(userId, {
       permissionRequested: true,
@@ -227,7 +259,6 @@ export async function requestFCMNotificationPermission(
       enabled: true,
       fcmToken: token,
     });
-
     return { granted: true, token };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
