@@ -15,3 +15,20 @@ CREATE INDEX IF NOT EXISTS idx_push_subscriptions_student
   ON push_subscriptions(student_id, enabled);
 CREATE INDEX IF NOT EXISTS idx_push_subscriptions_enabled
   ON push_subscriptions(enabled, updated_at);
+
+
+-- Auditable, administrator-initiated push campaigns.
+CREATE TABLE IF NOT EXISTS notification_campaigns (
+  id TEXT PRIMARY KEY,
+  created_by TEXT NOT NULL,
+  audience TEXT NOT NULL CHECK (audience IN ('all_opted_in', 'trial_or_expired', 'active_subscribers')),
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  action_url TEXT,
+  created_at INTEGER NOT NULL,
+  device_count INTEGER NOT NULL DEFAULT 0,
+  delivered_count INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_notification_campaigns_created
+  ON notification_campaigns(created_at DESC);
