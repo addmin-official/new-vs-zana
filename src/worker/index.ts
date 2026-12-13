@@ -5170,6 +5170,120 @@ export default {
         }
       }
 
+      // Administrator-only push campaign endpoint. No client-provided student IDs are accepted.
+      if (pathname === "/api/admin/notifications/campaign" && request.method === "POST") {
+        const admin = await verifyAdmin(request, env);
+        if (!admin.ok || !admin.uid) {
+          return new Response(JSON.stringify({ error: "UNAUTHORIZED" }), { status: 401, headers: responseHeaders });
+        }
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), { status: 503, headers: responseHeaders });
+        }
+        if (!env.FIREBASE_SERVICE_ACCOUNT_KEY && !env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+          return new Response(JSON.stringify({ error: "FCM_SERVICE_ACCOUNT_NOT_CONFIGURED" }), { status: 503, headers: responseHeaders });
+        }
+
+        const body = await request.json().catch(() => ({})) as {
+          title?: string; message?: string; audience?: string; actionUrl?: string;
+        };
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        const message = typeof body.message === "string" ? body.message.trim() : "";
+        const audience = body.audience || "all_opted_in";
+        const actionUrl = typeof body.actionUrl === "string" ? body.actionUrl.trim() : "/";
+        if (!title || title.length > 100 || !message || message.length > 1000) {
+          return new Response(JSON.stringify({ error: "INVALID_CAMPAIGN_CONTENT" }), { status: 400, headers: responseHeaders });
+        }
+        if (!["all_opted_in", "trial_or_expired", "active_subscribers"].includes(audience)) {
+          return new Response(JSON.stringify({ error: "INVALID_CAMPAIGN_AUDIENCE" }), { status: 400, headers: responseHeaders });
+        }
+        if (!actionUrl.startsWith("/") || actionUrl.startsWith("//") || actionUrl.length > 300) {
+          return new Response(JSON.stringify({ error: "INVALID_ACTION_URL" }), { status: 400, headers: responseHeaders });
+        }
+
+        const campaignId = `campaign_${crypto.randomUUID()}`;
+        const createdAt = Date.now();
+        await env.DB.prepare(
+          `INSERT INTO notification_campaigns
+           (id, created_by, audience, title, message, action_url, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).bind(campaignId, admin.uid, audience, title, message, actionUrl, createdAt).run();
+
+        const audienceClause = audience === "trial_or_expired"
+          ? "AND (s.status IS NULL OR s.status IN ('trial', 'expired'))"
+          : audience === "active_subscribers"
+            ? "AND s.status = 'active'"
+            : "";
+        const recipients = await env.DB.prepare(
+          `SELECT ps.id, ps.student_id AS studentId, ps.token
+           FROM push_subscriptions ps
+           LEFT JOIN subscriptions s ON s.user_id = ps.student_id
+           WHERE ps.enabled = 1 ${audienceClause}
+           ORDER BY ps.updated_at DESC
+           LIMIT 500`
+        ).all<{ id: string; studentId: string; token: string }>();
+
+        let deliveredCount = 0;
+        let failedCount = 0;
+        const deliveredStudents = new Set<string>();
+        const rows = recipients.results || [];
+        for (let i = 0; i < rows.length; i += 10) {
+          const batch = rows.slice(i, i + 10);
+          const results = await Promise.all(batch.map(async (recipient) => ({
+            recipient,
+            result: await sendFcmWebPush(env, {
+              token: recipient.token,
+              title,
+              body: message,
+              link: actionUrl,
+              tag: campaignId,
+            }),
+          })));
+          for (const { recipient, result } of results) {
+            if (result.ok) {
+              deliveredCount++;
+              deliveredStudents.add(recipient.studentId);
+            } else {
+              failedCount++;
+              if (result.permanentFailure) {
+                await env.DB.prepare(
+                  "UPDATE push_subscriptions SET enabled = 0, updated_at = ? WHERE id = ?"
+                ).bind(Date.now(), recipient.id).run();
+              }
+            }
+          }
+        }
+
+        for (const studentId of deliveredStudents) {
+          await env.DB.prepare(
+            `INSERT OR IGNORE INTO notifications
+             (id, student_id, type, title, message, action_label, action_url, created_at, read_at, priority, deduplication_key, expires_at)
+             VALUES (?, ?, 'system_action_required', ?, ?, 'بینین', ?, ?, NULL, 'normal', ?, NULL)`
+          ).bind(
+            `${campaignId}_${studentId.slice(0, 12)}`,
+            studentId,
+            title,
+            message,
+            actionUrl,
+            createdAt,
+            `uid:${studentId}:${campaignId}`
+          ).run();
+        }
+
+        await env.DB.prepare(
+          "UPDATE notification_campaigns SET device_count = ?, delivered_count = ?, failed_count = ? WHERE id = ?"
+        ).bind(rows.length, deliveredCount, failedCount, campaignId).run();
+
+        return new Response(JSON.stringify({
+          ok: true,
+          campaignId,
+          audience,
+          deviceCount: rows.length,
+          deliveredCount,
+          failedCount,
+          studentCount: deliveredStudents.size,
+        }), { status: 200, headers: responseHeaders });
+      }
+
       // ==========================================
       // NOTIFICATION SYSTEM ROUTES
       // ==========================================
