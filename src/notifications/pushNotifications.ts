@@ -180,7 +180,11 @@ export async function updatePushPreferences(
     const db = getFirestoreDb();
     if (db && userId) {
       const docRef = doc(db, "users", userId, "settings", "pushNotifications");
-      setDoc(docRef, updated, { merge: true }).catch(() => {});
+      // FCM registration tokens are private device credentials; keep them in local
+      // device state and the authenticated D1 subscription table, never Firestore.
+      const persistedPreferences = { ...updated };
+      delete persistedPreferences.fcmToken;
+      setDoc(docRef, persistedPreferences, { merge: true }).catch(() => {});
     }
   } catch {
     // Non-blocking
