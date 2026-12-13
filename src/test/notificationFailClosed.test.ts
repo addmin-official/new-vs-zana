@@ -200,6 +200,8 @@ describe("Blocker A — Notification routes return 503 DATABASE_UNAVAILABLE when
     ["POST", "/api/notifications/batch", { notifications: [{ id: "x", type: "test", title: "T", message: "M", deduplicationKey: "d" }] }],
     ["GET", "/api/notifications/preferences"],
     ["POST", "/api/notifications/preferences", { inAppEnabled: true }],
+    ["POST", "/api/notifications/push/register", { token: "x".repeat(120) }],
+    ["DELETE", "/api/notifications/push/register", { token: "x".repeat(120) }],
   ];
 
   for (const [method, path, body] of failedRoutes) {
