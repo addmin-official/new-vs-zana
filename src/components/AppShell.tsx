@@ -21,6 +21,24 @@ import {
   type SubscriptionStatusResponse,
 } from "../services/subscriptionService.ts";
 
+const SUBSCRIPTION_PROTECTED_TABS = new Set<NavItemKey>([
+  "chat",
+  "practice",
+  "assessment",
+  "rooms",
+  "pedagogy",
+  "labs",
+]);
+
+function hasActiveSubscriptionEntitlement(status: SubscriptionStatusResponse | null): boolean {
+  if (!status?.ok) return false;
+  if (status.status === "active" || status.subscription_active === true) return true;
+  if (status.status === "trial" || status.status === "trial_active") {
+    return status.is_expired === false && status.trial_active !== false;
+  }
+  return false;
+}
+
 export interface AppShellProps {
   children: ReactNode;
   activeTab?: NavItemKey;
@@ -70,23 +88,32 @@ export function AppShell({
   );
   const [showRestoredNotice, setShowRestoredNotice] = useState(false);
   const [subscriptionStatus, setSubscriptionStatus] = useState<SubscriptionStatusResponse | null>(null);
+  const [isSubscriptionStatusLoading, setIsSubscriptionStatusLoading] = useState(true);
   const [isSubscriptionModalOpen, setIsSubscriptionModalOpen] = useState(false);
   const [isTrialExpiredModalOpen, setIsTrialExpiredModalOpen] = useState(false);
   const [isCelebrationModalOpen, setIsCelebrationModalOpen] = useState(false);
 
   useEffect(() => {
-    if (!effectiveUserId || effectiveUserId === "default-guest") return;
+    if (!effectiveUserId || effectiveUserId === "default-guest") {
+      setIsSubscriptionStatusLoading(false);
+      return;
+    }
     let isMounted = true;
+    setIsSubscriptionStatusLoading(true);
     getSubscriptionStatus(effectiveUserId)
       .then((data) => {
         if (!isMounted) return;
         setSubscriptionStatus(data);
-        if (data.status === "trial" && !data.is_expired) {
+        if ((data.status === "trial" || data.status === "trial_active") && !data.is_expired) {
           setIsCelebrationModalOpen(true);
         }
       })
       .catch((err) => {
         console.warn("[AppShell] getSubscriptionStatus notice:", err);
+        if (isMounted) setSubscriptionStatus(null);
+      })
+      .finally(() => {
+        if (isMounted) setIsSubscriptionStatusLoading(false);
       });
 
     return () => {
@@ -141,14 +168,19 @@ export function AppShell({
 
   const handleNav = (tab: NavItemKey) => {
     setMobileMenuOpen(false);
-    const RESTRICTED_LAB_TABS: NavItemKey[] = ["chat", "practice", "assessment", "rooms"];
-    if (subscriptionStatus?.status === "unavailable" && RESTRICTED_LAB_TABS.includes(tab)) {
-      addNotification("warning", subscriptionStatus.error || "سێرڤەری داتابەیس لەم کاتەدا بەردەست نییە. تکایە کەمێکی تر هەوڵ بدەرەوە.");
-      return;
-    }
-    if (subscriptionStatus?.status === "expired" && subscriptionStatus?.is_expired && RESTRICTED_LAB_TABS.includes(tab)) {
-      setIsTrialExpiredModalOpen(true);
-      return;
+    if (SUBSCRIPTION_PROTECTED_TABS.has(tab)) {
+      if (isSubscriptionStatusLoading) {
+        addNotification("warning", "تکایە چاوەڕێ بکە تا دۆخی بەشداریکردن پشتڕاست دەکرێتەوە.");
+        return;
+      }
+      if (!hasActiveSubscriptionEntitlement(subscriptionStatus)) {
+        if (subscriptionStatus?.status === "expired" || subscriptionStatus?.is_expired) {
+          setIsTrialExpiredModalOpen(true);
+        } else {
+          addNotification("warning", subscriptionStatus?.error || "نەتوانرا مافی دەستگەیشتنت پشتڕاست بکرێتەوە. تکایە دواتر هەوڵ بدەرەوە.");
+        }
+        return;
+      }
     }
     if (onTabChange) {
       onTabChange(tab);
@@ -320,7 +352,34 @@ export function AppShell({
             paddingBottom: activeTab === "chat" ? 0 : "calc(5.25rem + env(safe-area-inset-bottom, 0px))",
           }}
         >
-          {children}
+          {SUBSCRIPTION_PROTECTED_TABS.has(activeTab) && (isSubscriptionStatusLoading || !hasActiveSubscriptionEntitlement(subscriptionStatus)) ? (
+            <section
+              role="status"
+              aria-live="polite"
+              className="m-4 rounded-2xl border border-amber-200 bg-amber-50 p-6 text-center text-slate-800 dark:border-amber-900 dark:bg-amber-950/30 dark:text-slate-100"
+              dir="rtl"
+            >
+              <h2 className="text-lg font-bold">
+                {isSubscriptionStatusLoading ? "پشتڕاستکردنەوەی بەشداریکردن..." : "ئەم بەشە پێویستی بە بەشداریکردنی چالاک هەیە"}
+              </h2>
+              <p className="mt-2 text-sm">
+                {isSubscriptionStatusLoading
+                  ? "تکایە چاوەڕێ بکە؛ ناوەڕۆکی پارێزراو تا پشتڕاستکردنەوە بار ناکرێت."
+                  : subscriptionStatus?.status === "expired" || subscriptionStatus?.is_expired
+                    ? "ماوەی تاقیکردنەوە یان بەشداریکردنەکەت تەواو بووە. بۆ بەردەوامبوون پلانی بەشداریکردن چالاک بکە."
+                    : "نەتوانرا مافی دەستگەیشتنت پشتڕاست بکرێتەوە. تکایە پەیوەندی ئینتەرنێت و دۆخی هەژمارەکەت بپشکنە و دووبارە هەوڵ بدەرەوە."}
+              </p>
+              {!isSubscriptionStatusLoading && (
+                <button
+                  type="button"
+                  onClick={() => setIsSubscriptionModalOpen(true)}
+                  className="mt-4 rounded-xl bg-indigo-600 px-5 py-3 text-sm font-bold text-white hover:bg-indigo-700"
+                >
+                  چالاککردنی بەشداریکردن
+                </button>
+              )}
+            </section>
+          ) : children}
         </main>
       </div>
 
