@@ -123,6 +123,7 @@ export function AdminDashboard({
   const [selectedStudent, setSelectedStudent] = useState<StudentListItem | null>(null);
   const [passwordResetNotice, setPasswordResetNotice] = useState<string | null>(null);
   const [announcementText, setAnnouncementText] = useState("");
+  const [announcementAudience, setAnnouncementAudience] = useState<"all_opted_in" | "trial_or_expired" | "active_subscribers">("trial_or_expired");
   const [isBroadcasting, setIsBroadcasting] = useState(false);
   const systemAudit = useSystemAuditLogs();
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -211,25 +212,55 @@ export function AdminDashboard({
     setIsBroadcasting(true);
     try {
       const auth = getFirebaseAuth();
-      const adminEmail = auth?.currentUser?.email || ADMIN_EMAIL;
-      const result = await broadcastToAllStudents(
-        "ئاگاداری لە بەڕێوەبەرایەتی زانا 📢",
-        announcementText.trim(),
-        adminEmail
-      );
+      const currentUser = auth?.currentUser;
+      if (!currentUser) throw new Error("ADMIN_AUTH_REQUIRED");
+      const adminEmail = currentUser.email || ADMIN_EMAIL;
+      const title = "ئاگاداری لە بەڕێوەبەرایەتی زانا 📢";
+      const message = announcementText.trim();
 
-      await notificationEngine.addNotification("all_broadcast", {
-        type: "study_reminder",
-        title: "ئاگاداری لە بەڕێوەبەرایەتی زانا 📢",
-        message: announcementText.trim(),
-        actionLabel: "بینین",
-        actionUrl: "/home",
+      let inAppMessage = "";
+      if (announcementAudience === "all_opted_in") {
+        const result = await broadcastToAllStudents(title, message, adminEmail);
+        inAppMessage = result.message;
+        await notificationEngine.addNotification("all_broadcast", {
+          type: "study_reminder",
+          title,
+          message,
+          actionLabel: "بینین",
+          actionUrl: "/home",
+        });
+      }
+
+      const idToken = await currentUser.getIdToken();
+      const response = await fetch("/api/admin/notifications/campaign", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          title,
+          message,
+          audience: announcementAudience,
+          actionUrl: announcementAudience === "trial_or_expired" ? "/subscription" : "/home",
+        }),
       });
+      const campaign = await response.json() as {
+        ok?: boolean; error?: string; deviceCount?: number; deliveredCount?: number; failedCount?: number;
+      };
+      if (!response.ok || !campaign.ok) {
+        throw new Error(campaign.error || "PUSH_CAMPAIGN_FAILED");
+      }
 
       setAnnouncementText("");
-      showToast(result.message || "ئاگاداری بە سەرکەوتوویی بۆ سەرجەم قوتابیان بڵاوکرایەوە ✅");
+      const audienceLabel = announcementAudience === "trial_or_expired"
+        ? "تاقیکردنەوە و سەبسکرێپشنی ناتەواو"
+        : announcementAudience === "active_subscribers"
+          ? "بەشداربووانی چالاک"
+          : "هەموو بەکارهێنەرانی مۆڵەتدەر";
+      showToast(`${audienceLabel}: ${campaign.deliveredCount || 0} ئاگاداری لە ${campaign.deviceCount || 0} ئامێر گەیشت. ${inAppMessage}`);
     } catch {
-      showToast("هەڵەیەک ڕوویدا لە کاتی ناردنی ئاگاداری.");
+      showToast("نەتوانرا کەمپەینی ئاگادارکردنەوە بنێردرێت. ڕێکخستنی FCM و مۆڵەتی ئادمین بپشکنە.");
     } finally {
       setIsBroadcasting(false);
     }
@@ -1094,6 +1125,19 @@ export function AdminDashboard({
               </h3>
 
               <form onSubmit={handleBroadcastAnnouncement} className="space-y-3">
+                <div className="space-y-1">
+                  <label htmlFor="notification-audience" className="block text-[11px] font-bold text-slate-300">گروپی بەشداربووان</label>
+                  <select
+                    id="notification-audience"
+                    value={announcementAudience}
+                    onChange={(e) => setAnnouncementAudience(e.target.value as typeof announcementAudience)}
+                    className="w-full bg-slate-800 border border-slate-700 rounded-xl p-3 text-xs text-white"
+                  >
+                    <option value="trial_or_expired">تاقیکردنەوە و سەبسکرێپشنی تەواوبوو — پێشنیاری سەبسکرێپشن</option>
+                    <option value="active_subscribers">بەشداربووانی چالاک — تایبەتمەندی و نوێکارییەکان</option>
+                    <option value="all_opted_in">هەموو قوتابیانی مۆڵەتدەر — ئاگاداریی گشتی</option>
+                  </select>
+                </div>
                 <textarea
                   value={announcementText}
                   onChange={(e) => setAnnouncementText(e.target.value)}
