@@ -31,11 +31,9 @@ const SUBSCRIPTION_PROTECTED_TABS = new Set<NavItemKey>([
 ]);
 
 function hasActiveSubscriptionEntitlement(status: SubscriptionStatusResponse | null): boolean {
-  if (!status?.ok) return false;
-  if (status.status === "active" || status.subscription_active === true) return true;
-  if (status.status === "trial" || status.status === "trial_active") {
-    return status.is_expired === false && status.trial_active !== false;
-  }
+  if (!status?.ok || status.is_expired !== false) return false;
+  if (status.status === "active") return status.subscription_active === true;
+  if (status.status === "trial") return status.trial_active === true;
   return false;
 }
 
