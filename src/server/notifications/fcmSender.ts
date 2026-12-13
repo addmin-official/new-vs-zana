@@ -104,17 +104,16 @@ export async function sendFcmWebPush(
         body: JSON.stringify({
           message: {
             token: input.token,
-            notification: { title: input.title, body: input.body },
+            // Data-only messages are rendered by the dedicated service worker to avoid
+            // duplicate browser notifications from Firebase's automatic display path.
+            data: {
+              title: input.title,
+              body: input.body,
+              url: input.link || "/",
+              tag: input.tag || "zana-notification",
+            },
             webpush: {
-              notification: {
-                title: input.title,
-                body: input.body,
-                icon: "/icons/icon-192x192.png",
-                badge: "/icons/icon-192x192.png",
-                tag: input.tag || "zana-notification",
-                renotify: false,
-                data: { url: input.link || "/" },
-              },
+              headers: { TTL: "3600", Urgency: "normal" },
               fcmOptions: { link: input.link || "/" },
             },
           },
