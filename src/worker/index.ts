@@ -5920,6 +5920,10 @@ export default {
     });
 
     const pushReminderTask = (async () => {
+      if (!env.FIREBASE_SERVICE_ACCOUNT_KEY && !env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+        console.warn("[Worker Cron] FCM service account is not configured; push reminders are disabled.");
+        return { sent: 0, failed: 0, skipped: "FCM_SERVICE_ACCOUNT_NOT_CONFIGURED" };
+      }
       const localParts = new Intl.DateTimeFormat("en-GB", {
         timeZone: "Asia/Baghdad",
         year: "numeric",
