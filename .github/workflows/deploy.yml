@@ -49,6 +49,7 @@ jobs:
           VITE_FIREBASE_AUTH_DOMAIN: "${{ env.FIREBASE_PROJECT_ID }}.firebaseapp.com"
           VITE_FIREBASE_STORAGE_BUCKET: "${{ env.FIREBASE_PROJECT_ID }}.firebasestorage.app"
           VITE_FIREBASE_APP_ID: ${{ vars.VITE_FIREBASE_APP_ID || (github.event_name != 'pull_request' && secrets.VITE_FIREBASE_APP_ID || '') }}
+          VITE_FIREBASE_VAPID_KEY: ${{ vars.VITE_FIREBASE_VAPID_KEY || (github.event_name != 'pull_request' && secrets.VITE_FIREBASE_VAPID_KEY || '') }}
         run: |
           npm run build:client
 
