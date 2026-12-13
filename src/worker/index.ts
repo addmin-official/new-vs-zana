@@ -5213,22 +5213,46 @@ export default {
           : audience === "active_subscribers"
             ? "AND s.status = 'active'"
             : "";
+        const consentClause = audience === "all_opted_in"
+          ? "AND COALESCE(np.system_enabled, 1) = 1"
+          : "AND COALESCE(np.marketing_enabled, 0) = 1";
         const recipients = await env.DB.prepare(
-          `SELECT ps.id, ps.student_id AS studentId, ps.token
+          `SELECT ps.id, ps.student_id AS studentId, ps.token,
+                  COALESCE(np.quiet_hours_start, '22:00') AS quietStart,
+                  COALESCE(np.quiet_hours_end, '07:00') AS quietEnd
            FROM push_subscriptions ps
            LEFT JOIN subscriptions s ON s.user_id = ps.student_id
-           WHERE ps.enabled = 1 ${audienceClause}
+           LEFT JOIN notification_preferences np ON np.student_id = ps.student_id
+           WHERE ps.enabled = 1 ${audienceClause} ${consentClause}
            ORDER BY ps.updated_at DESC
            LIMIT 500`
-        ).all<{ id: string; studentId: string; token: string }>();
+        ).all<{ id: string; studentId: string; token: string; quietStart: string; quietEnd: string }>();
 
+        const campaignNow = new Date();
+        const campaignParts = new Intl.DateTimeFormat("en-GB", {
+          timeZone: "Asia/Baghdad", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+        }).formatToParts(campaignNow);
+        const part = (type: string) => campaignParts.find((item) => item.type === type)?.value || "0";
+        const campaignMinute = Number(part("hour")) * 60 + Number(part("minute"));
         let deliveredCount = 0;
         let failedCount = 0;
+        let suppressedCount = 0;
         const deliveredStudents = new Set<string>();
         const rows = recipients.results || [];
         for (let i = 0; i < rows.length; i += 10) {
           const batch = rows.slice(i, i + 10);
-          const results = await Promise.all(batch.map(async (recipient) => ({
+          const eligible = batch.filter((recipient) => {
+            const start = String(recipient.quietStart || "22:00").split(":").map(Number);
+            const end = String(recipient.quietEnd || "07:00").split(":").map(Number);
+            const startMinute = start[0] * 60 + start[1];
+            const endMinute = end[0] * 60 + end[1];
+            const quiet = startMinute === endMinute ? false : startMinute < endMinute
+              ? campaignMinute >= startMinute && campaignMinute < endMinute
+              : campaignMinute >= startMinute || campaignMinute < endMinute;
+            if (quiet) suppressedCount++;
+            return !quiet;
+          });
+          const results = await Promise.all(eligible.map(async (recipient) => ({
             recipient,
             result: await sendFcmWebPush(env, {
               token: recipient.token,
@@ -5280,6 +5304,7 @@ export default {
           deviceCount: rows.length,
           deliveredCount,
           failedCount,
+          suppressedCount,
           studentCount: deliveredStudents.size,
         }), { status: 200, headers: responseHeaders });
       }
