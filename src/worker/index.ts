@@ -5654,7 +5654,7 @@ export default {
                       plan_reminders_enabled as planRemindersEnabled, next_best_action_enabled as nextBestActionEnabled,
                       deadlines_enabled as deadlinesEnabled, task_recovery_enabled as taskRecoveryEnabled,
                       achievements_enabled as achievementsEnabled, weak_concept_enabled as weakConceptEnabled,
-                      assessment_enabled as assessmentEnabled, system_enabled as systemEnabled, updated_at as updatedAt
+                      assessment_enabled as assessmentEnabled, system_enabled as systemEnabled, marketing_enabled as marketingEnabled, updated_at as updatedAt
                FROM notification_preferences WHERE student_id = ?`
             ).bind(studentId).first<{
               studentId: string;
@@ -5670,6 +5670,7 @@ export default {
               weakConceptEnabled: number;
               assessmentEnabled: number;
               systemEnabled: number;
+              marketingEnabled: number;
               updatedAt: number;
             }>();
 
@@ -5691,6 +5692,7 @@ export default {
                     weakConceptEnabled: Boolean(row.weakConceptEnabled),
                     assessmentEnabled: Boolean(row.assessmentEnabled),
                     systemEnabled: Boolean(row.systemEnabled),
+                    marketingEnabled: Boolean(row.marketingEnabled),
                     updatedAt: row.updatedAt,
                   },
                 }),
@@ -5715,6 +5717,7 @@ export default {
                   weakConceptEnabled: true,
                   assessmentEnabled: true,
                   systemEnabled: true,
+                  marketingEnabled: false,
                   updatedAt: Date.now(),
                 },
               }),
@@ -5752,13 +5755,14 @@ export default {
             const weakConceptEnabled = body.weakConceptEnabled !== false ? 1 : 0;
             const assessmentEnabled = body.assessmentEnabled !== false ? 1 : 0;
             const systemEnabled = body.systemEnabled !== false ? 1 : 0;
+            const marketingEnabled = body.marketingEnabled === true ? 1 : 0;
 
             await env.DB.prepare(
               `INSERT INTO notification_preferences
                (student_id, in_app_enabled, daily_reminder_time, quiet_hours_start, quiet_hours_end,
                 plan_reminders_enabled, next_best_action_enabled, deadlines_enabled, task_recovery_enabled,
-                achievements_enabled, weak_concept_enabled, assessment_enabled, system_enabled, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                achievements_enabled, weak_concept_enabled, assessment_enabled, system_enabled, marketing_enabled, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(student_id) DO UPDATE SET
                 in_app_enabled = excluded.in_app_enabled,
                 daily_reminder_time = excluded.daily_reminder_time,
@@ -5772,6 +5776,7 @@ export default {
                 weak_concept_enabled = excluded.weak_concept_enabled,
                 assessment_enabled = excluded.assessment_enabled,
                 system_enabled = excluded.system_enabled,
+                marketing_enabled = excluded.marketing_enabled,
                 updated_at = excluded.updated_at`
             ).bind(
               studentId,
@@ -5787,6 +5792,7 @@ export default {
               weakConceptEnabled,
               assessmentEnabled,
               systemEnabled,
+              marketingEnabled,
               now
             ).run();
 
@@ -5807,6 +5813,7 @@ export default {
                   weakConceptEnabled: Boolean(weakConceptEnabled),
                   assessmentEnabled: Boolean(assessmentEnabled),
                   systemEnabled: Boolean(systemEnabled),
+                  marketingEnabled: Boolean(marketingEnabled),
                   updatedAt: now,
                 },
               }),
