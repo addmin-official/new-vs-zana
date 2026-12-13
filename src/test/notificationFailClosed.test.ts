@@ -448,7 +448,7 @@ describe("Browser push registration and FCM delivery boundaries", () => {
       }),
       baseEnv(createMockD1()) as never
     );
-    assert.equal(response.status, 401);
+    assert.equal(response.status, 403);
   });
 
   test("fails closed when FCM service-account credentials are absent", async () => {
