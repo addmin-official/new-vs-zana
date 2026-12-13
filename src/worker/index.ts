@@ -82,6 +82,7 @@ import {
   getPayoutCommissions,
   runScheduledCommissionRelease,
 } from "../server/partnership/partnershipService.ts";
+import { sendFcmWebPush } from "../server/notifications/fcmSender.ts";
 
 export { AdminCommandDO };
 
@@ -5177,6 +5178,50 @@ export default {
         if (authResult instanceof Response) return authResult;
         const studentId = authResult.user.uid;
 
+        // POST /api/notifications/push/register — persist a token only after authenticated opt-in.
+        if (pathname === "/api/notifications/push/register" && request.method === "POST") {
+          if (!env.DB) {
+            return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), { status: 503, headers: responseHeaders });
+          }
+          const body = await request.json().catch(() => ({})) as { token?: string; userAgent?: string };
+          const token = typeof body.token === "string" ? body.token.trim() : "";
+          if (token.length < 100 || token.length > 4096) {
+            return new Response(JSON.stringify({ error: "INVALID_FCM_TOKEN" }), { status: 400, headers: responseHeaders });
+          }
+          const now = Date.now();
+          try {
+            await env.DB.prepare(
+              `INSERT INTO push_subscriptions
+               (id, student_id, token, user_agent, enabled, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 1, ?, ?)
+               ON CONFLICT(token) DO UPDATE SET
+                 student_id = excluded.student_id,
+                 user_agent = excluded.user_agent,
+                 enabled = 1,
+                 updated_at = excluded.updated_at`
+            ).bind(crypto.randomUUID(), studentId, token, (body.userAgent || "").slice(0, 300), now, now).run();
+            return new Response(JSON.stringify({ ok: true }), { status: 200, headers: responseHeaders });
+          } catch {
+            return new Response(JSON.stringify({ error: "PUSH_REGISTRATION_FAILED" }), { status: 500, headers: responseHeaders });
+          }
+        }
+
+        // DELETE /api/notifications/push/register — revoke only this student's token.
+        if (pathname === "/api/notifications/push/register" && request.method === "DELETE") {
+          if (!env.DB) {
+            return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), { status: 503, headers: responseHeaders });
+          }
+          const body = await request.json().catch(() => ({})) as { token?: string };
+          const token = typeof body.token === "string" ? body.token.trim() : "";
+          if (!token) {
+            return new Response(JSON.stringify({ error: "INVALID_FCM_TOKEN" }), { status: 400, headers: responseHeaders });
+          }
+          await env.DB.prepare(
+            "DELETE FROM push_subscriptions WHERE student_id = ? AND token = ?"
+          ).bind(studentId, token).run();
+          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: responseHeaders });
+        }
+
         // GET /api/notifications
         if (pathname === "/api/notifications" && request.method === "GET") {
           const unreadOnly = url.searchParams.get("unreadOnly") === "true";
@@ -5715,19 +5760,110 @@ export default {
     ctx?: { waitUntil(promise: Promise<unknown>): void }
   ) {
     if (!env.DB) {
-      console.warn("[Worker Cron] DB binding missing; skipping scheduled commission release.");
+      console.warn("[Worker Cron] DB binding missing; skipping scheduled jobs.");
       return;
     }
-    const task = runScheduledCommissionRelease(env.DB, {
-      now: event?.scheduledTime || Date.now(),
+
+    const now = new Date(event?.scheduledTime || Date.now());
+    const commissionTask = runScheduledCommissionRelease(env.DB, {
+      now: now.getTime(),
       batchSize: 100,
     }).then((result) => {
       console.log("[Worker Cron] commission_release completed:", result);
       return result;
     });
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(task);
-    }
+
+    const pushReminderTask = (async () => {
+      const localParts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Baghdad",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).formatToParts(now);
+      const part = (type: string) => localParts.find((item) => item.type === type)?.value || "";
+      const today = `${part("year")}-${part("month")}-${part("day")}`;
+      const currentMinute = Number(part("hour")) * 60 + Number(part("minute"));
+      const rows = await env.DB!.prepare(
+        `SELECT ps.id, ps.student_id AS studentId, ps.token,
+                ps.last_daily_reminder_date AS lastReminderDate,
+                np.daily_reminder_time AS reminderTime,
+                np.quiet_hours_start AS quietStart,
+                np.quiet_hours_end AS quietEnd,
+                np.plan_reminders_enabled AS planRemindersEnabled
+         FROM push_subscriptions ps
+         JOIN notification_preferences np ON np.student_id = ps.student_id
+         WHERE ps.enabled = 1 AND np.plan_reminders_enabled = 1`
+      ).all<{
+        id: string; studentId: string; token: string; lastReminderDate: string | null;
+        reminderTime: string; quietStart: string; quietEnd: string; planRemindersEnabled: number;
+      }>();
+
+      let sent = 0;
+      let failed = 0;
+      for (const row of rows.results || []) {
+        if (row.lastReminderDate === today) continue;
+        const [hour, minute] = String(row.reminderTime || "18:00").split(":").map(Number);
+        if (!Number.isFinite(hour) || !Number.isFinite(minute)) continue;
+        const targetMinute = hour * 60 + minute;
+        // Cron runs every 15 minutes; send once in the first slot after the student's chosen time.
+        if (currentMinute < targetMinute || currentMinute >= targetMinute + 15) continue;
+
+        const quietStart = String(row.quietStart || "22:00").split(":").map(Number);
+        const quietEnd = String(row.quietEnd || "07:00").split(":").map(Number);
+        const startMinute = quietStart[0] * 60 + quietStart[1];
+        const endMinute = quietEnd[0] * 60 + quietEnd[1];
+        const inQuietHours = startMinute === endMinute
+          ? false
+          : startMinute < endMinute
+            ? currentMinute >= startMinute && currentMinute < endMinute
+            : currentMinute >= startMinute || currentMinute < endMinute;
+        if (inQuietHours) continue;
+
+        const result = await sendFcmWebPush(env, {
+          token: row.token,
+          title: "کاتی فێربوونە 📚",
+          body: "پلانی خوێندنی ئەمڕۆت چاوەڕێتە. بە هەنگاوێکی بچووک دەست پێ بکە.",
+          link: "/plan",
+          tag: `zana-daily-study-${today}`,
+        });
+        if (result.ok) {
+          await env.DB!.prepare(
+            "UPDATE push_subscriptions SET last_daily_reminder_date = ?, updated_at = ? WHERE id = ?"
+          ).bind(today, now.getTime(), row.id).run();
+          const notificationId = `push_daily_${row.studentId.slice(0, 8)}_${today}`;
+          await env.DB!.prepare(
+            `INSERT OR IGNORE INTO notifications
+             (id, student_id, type, title, message, action_label, action_url, created_at, read_at, priority, deduplication_key, expires_at)
+             VALUES (?, ?, 'plan_reminder', ?, ?, ?, ?, ?, NULL, 'normal', ?, NULL)`
+          ).bind(
+            notificationId, row.studentId, "کاتی فێربوونە 📚",
+            "پلانی خوێندنی ئەمڕۆت چاوەڕێتە. بە هەنگاوێکی بچووک دەست پێ بکە.",
+            "پلانی ئەمڕۆ ببینە", "/plan", now.getTime(),
+            `uid:${row.studentId}:daily-push:${today}`
+          ).run();
+          sent++;
+        } else {
+          failed++;
+          if (result.permanentFailure) {
+            await env.DB!.prepare(
+              "UPDATE push_subscriptions SET enabled = 0, updated_at = ? WHERE id = ?"
+            ).bind(now.getTime(), row.id).run();
+          }
+          console.warn("[Worker Cron] FCM delivery failed:", result.error);
+        }
+      }
+      console.log("[Worker Cron] daily_push_reminders completed:", { sent, failed });
+      return { sent, failed };
+    })().catch((error) => {
+      console.error("[Worker Cron] daily_push_reminders failed:", error);
+      throw error;
+    });
+
+    const task = Promise.allSettled([commissionTask, pushReminderTask]);
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
     await task;
   },
 };
