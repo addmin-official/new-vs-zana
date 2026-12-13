@@ -144,6 +144,7 @@ export default defineConfig(({ mode }) => {
       'import.meta.env.VITE_FIREBASE_MEASUREMENT_ID': JSON.stringify(getEnv('VITE_FIREBASE_MEASUREMENT_ID')),
       'import.meta.env.VITE_FIREBASE_OAUTH_CLIENT_ID': JSON.stringify(getEnv('VITE_FIREBASE_OAUTH_CLIENT_ID')),
       'import.meta.env.VITE_FIREBASE_RECAPTCHA_SITE_KEY': JSON.stringify(getEnv('VITE_FIREBASE_RECAPTCHA_SITE_KEY')),
+      'import.meta.env.VITE_FIREBASE_VAPID_KEY': JSON.stringify(getEnv('VITE_FIREBASE_VAPID_KEY')),
     },
     server: {
       hmr: process.env.DISABLE_HMR !== 'true',
