@@ -206,16 +206,6 @@ export async function requestFCMNotificationPermission(
   }
 
   try {
-    const permission = await Notification.requestPermission();
-    if (permission !== "granted") {
-      await updatePushPreferences(userId, {
-        permissionRequested: true,
-        permissionRequestedAt: Date.now(),
-        enabled: false,
-      });
-      return { granted: false, error: "مۆڵەتی ناردنی ئاگاداری ڕەتکرایەوە لە لایەن بەکارهێنەرەوە." };
-    }
-
     const app = getFirebaseApp();
     if (!app) {
       return { granted: false, error: "FIREBASE_NOT_CONFIGURED" };
@@ -226,6 +216,17 @@ export async function requestFCMNotificationPermission(
       (import.meta as unknown as { env?: { VITE_FIREBASE_VAPID_KEY?: string } })?.env?.VITE_FIREBASE_VAPID_KEY;
     if (!configuredVapidKey) {
       return { granted: false, error: "VAPID_PUBLIC_KEY_NOT_CONFIGURED" };
+    }
+
+    // Do not request browser permission until Firebase and VAPID are ready.
+    const permission = await Notification.requestPermission();
+    if (permission !== "granted") {
+      await updatePushPreferences(userId, {
+        permissionRequested: true,
+        permissionRequestedAt: Date.now(),
+        enabled: false,
+      });
+      return { granted: false, error: "مۆڵەتی ناردنی ئاگاداری ڕەتکرایەوە لە لایەن بەکارهێنەرەوە." };
     }
 
     const registration = await navigator.serviceWorker.register(
