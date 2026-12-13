@@ -6005,8 +6005,127 @@ export default {
           console.warn("[Worker Cron] FCM delivery failed:", result.error);
         }
       }
+      // Trial-expiry reminders are promotional lifecycle messages and require
+      // the student's separate marketing opt-in. They are deduplicated per trial stage.
+      const trialRows = await env.DB!.prepare(
+        `SELECT ps.id, ps.student_id AS studentId, ps.token,
+                s.trial_ends_at AS trialEndsAt,
+                COALESCE(np.quiet_hours_start, '22:00') AS quietStart,
+                COALESCE(np.quiet_hours_end, '07:00') AS quietEnd
+         FROM push_subscriptions ps
+         JOIN subscriptions s ON s.user_id = ps.student_id
+         LEFT JOIN notification_preferences np ON np.student_id = ps.student_id
+         WHERE ps.enabled = 1
+           AND s.status = 'trial'
+           AND COALESCE(np.marketing_enabled, 0) = 1
+         ORDER BY ps.updated_at DESC
+         LIMIT 500`
+      ).all<{
+        id: string; studentId: string; token: string; trialEndsAt: number;
+        quietStart: string; quietEnd: string;
+      }>();
+
+      const trialGroups = new Map<string, {
+        studentId: string; trialEndsAt: number; quietStart: string; quietEnd: string;
+        devices: Array<{ id: string; token: string }>; stage: "24h" | "2h";
+      }>();
+      for (const row of trialRows.results || []) {
+        const remainingMs = Number(row.trialEndsAt) - now.getTime();
+        const stage = remainingMs > 0 && remainingMs <= 24 * 60 * 60 * 1000 && remainingMs > 23.75 * 60 * 60 * 1000
+          ? "24h"
+          : remainingMs > 0 && remainingMs <= 2 * 60 * 60 * 1000 && remainingMs > 1.75 * 60 * 60 * 1000
+            ? "2h"
+            : null;
+        if (!stage) continue;
+        const key = `${row.studentId}:${row.trialEndsAt}:${stage}`;
+        const existing = trialGroups.get(key);
+        if (existing) {
+          existing.devices.push({ id: row.id, token: row.token });
+        } else {
+          trialGroups.set(key, {
+            studentId: row.studentId,
+            trialEndsAt: Number(row.trialEndsAt),
+            quietStart: row.quietStart || "22:00",
+            quietEnd: row.quietEnd || "07:00",
+            devices: [{ id: row.id, token: row.token }],
+            stage,
+          });
+        }
+      }
+
+      let trialDelivered = 0;
+      let trialFailed = 0;
+      for (const group of trialGroups.values()) {
+        const deduplicationKey = `uid:${group.studentId}:trial-expiry:${group.stage}:${group.trialEndsAt}`;
+        const alreadySent = await env.DB!.prepare(
+          "SELECT id FROM notifications WHERE deduplication_key = ?"
+        ).bind(deduplicationKey).first<{ id: string }>();
+        if (alreadySent) continue;
+
+        const start = group.quietStart.split(":").map(Number);
+        const end = group.quietEnd.split(":").map(Number);
+        const startMinute = start[0] * 60 + start[1];
+        const endMinute = end[0] * 60 + end[1];
+        const inQuietHours = startMinute === endMinute ? false : startMinute < endMinute
+          ? currentMinute >= startMinute && currentMinute < endMinute
+          : currentMinute >= startMinute || currentMinute < endMinute;
+        if (inQuietHours) continue;
+
+        const title = group.stage === "24h"
+          ? "ماوەی تاقیکردنەوەکەت سبەی کۆتایی دێت"
+          : "تەنها دوو کاتژمێر ماوە بۆ کۆتایی تاقیکردنەوە";
+        const body = group.stage === "24h"
+          ? "بۆ بەردەوامبوون لە وانەکان و دەستگەیشتن بە هەموو تواناکانی زانا، پلانی گونجاوت هەڵبژێرە."
+          : "ماوەی تاقیکردنەوەکەت نزیکی کۆتاییە. دەتوانیت ئێستا پلانی بەشداربوون هەڵبژێریت.";
+        let studentDelivered = 0;
+        for (let i = 0; i < group.devices.length; i += 10) {
+          const deviceBatch = group.devices.slice(i, i + 10);
+          const deliveryResults = await Promise.all(deviceBatch.map(async (device) => ({
+            device,
+            result: await sendFcmWebPush(env, {
+              token: device.token,
+              title,
+              body,
+              link: "/subscription",
+              tag: `zana-trial-expiry-${group.stage}-${group.trialEndsAt}`,
+            }),
+          })));
+          for (const delivery of deliveryResults) {
+            if (delivery.result.ok) {
+              studentDelivered++;
+              trialDelivered++;
+            } else {
+              trialFailed++;
+              if (delivery.result.permanentFailure) {
+                await env.DB!.prepare(
+                  "UPDATE push_subscriptions SET enabled = 0, updated_at = ? WHERE id = ?"
+                ).bind(now.getTime(), delivery.device.id).run();
+              }
+            }
+          }
+        }
+
+        if (studentDelivered > 0) {
+          await env.DB!.prepare(
+            `INSERT OR IGNORE INTO notifications
+             (id, student_id, type, title, message, action_label, action_url, created_at, read_at, priority, deduplication_key, expires_at)
+             VALUES (?, ?, 'subscription_reminder', ?, ?, 'بینینی پلانەکان', '/subscription', ?, NULL, 'high', ?, NULL)`
+          ).bind(
+            `trial_expiry_${group.studentId.slice(0, 8)}_${group.stage}_${group.trialEndsAt}`,
+            group.studentId,
+            title,
+            body,
+            now.getTime(),
+            deduplicationKey
+          ).run();
+        }
+      }
+
       console.log("[Worker Cron] daily_push_reminders completed:", { sent, failed });
-      return { sent, failed };
+      console.log("[Worker Cron] trial_expiry_push_reminders completed:", {
+        delivered: trialDelivered, failed: trialFailed, candidates: trialGroups.size,
+      });
+      return { sent, failed, trialDelivered, trialFailed };
     })().catch((error) => {
       console.error("[Worker Cron] daily_push_reminders failed:", error);
       throw error;
