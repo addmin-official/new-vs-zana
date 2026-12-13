@@ -316,7 +316,7 @@ describe("Blocker D — Notification ownership and student isolation", () => {
       daily_reminder_time: "20:00", quiet_hours_start: "23:00", quiet_hours_end: "06:00",
       plan_reminders_enabled: 1, next_best_action_enabled: 1, deadlines_enabled: 1,
       task_recovery_enabled: 1, achievements_enabled: 1, weak_concept_enabled: 1,
-      assessment_enabled: 1, system_enabled: 1, updated_at: Date.now()
+      assessment_enabled: 1, system_enabled: 1, marketing_enabled: 0, updated_at: Date.now()
     };
     const db = createMockD1([{ ...notifA }, { ...notifB }], [prefB]);
     // A posts to preferences — it should only write A's preferences, not B's
