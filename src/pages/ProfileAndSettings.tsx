@@ -31,6 +31,7 @@ import { useStudentProfile } from "../features/student/useStudentProfile.ts";
 import { useStudentMastery } from "../learning/hooks/useStudentMastery.ts";
 import { notificationService } from "../services/notificationService.ts";
 import { NotificationPreferences, DEFAULT_NOTIFICATION_PREFERENCES } from "../domain/notification.ts";
+import { getPushPreferences, requestFCMNotificationPermission, revokePushNotifications } from "../notifications/pushNotifications.ts";
 import { useTranslation } from "../hooks/useTranslation.ts";
 import { DownloadManager } from "../components/DownloadManager.tsx";
 import { StudentGamificationCard } from "../components/StudentGamificationCard.tsx";
@@ -185,6 +186,51 @@ export function ProfileAndSettings({
     DEFAULT_NOTIFICATION_PREFERENCES(studentProfile?.id || user.id)
   );
   const [isSavingNotifs, setIsSavingNotifs] = useState(false);
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [pushMessage, setPushMessage] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (!effectiveUid) return;
+    getPushPreferences(effectiveUid).then((preferences) => {
+      setPushEnabled(Boolean(preferences.enabled && preferences.fcmToken));
+    }).catch(() => setPushEnabled(false));
+  }, [effectiveUid]);
+
+  const handleEnablePush = async () => {
+    if (!effectiveUid || pushBusy) return;
+    setPushBusy(true);
+    setPushMessage(null);
+    try {
+      const result = await requestFCMNotificationPermission(effectiveUid);
+      if (result.granted && result.token) {
+        setPushEnabled(true);
+        setPushMessage("ئاگادارکردنەوەی سەر شاشە چالاک کرا.");
+      } else {
+        setPushEnabled(false);
+        setPushMessage(result.error || "نەتوانرا ئاگادارکردنەوە چالاک بکرێت.");
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleDisablePush = async () => {
+    if (!effectiveUid || pushBusy) return;
+    setPushBusy(true);
+    setPushMessage(null);
+    try {
+      const revoked = await revokePushNotifications(effectiveUid);
+      if (revoked) {
+        setPushEnabled(false);
+        setPushMessage("ئاگادارکردنەوەی سەر شاشە ناچالاک کرا.");
+      } else {
+        setPushMessage("نەتوانرا مۆڵەتی ئاگادارکردنەوە لە سێرڤەرەوە بسڕدرێتەوە. تکایە دووبارە هەوڵ بدەرەوە.");
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  };
 
   React.useEffect(() => {
     const studentId = studentProfile?.id || user.id;
@@ -655,6 +701,30 @@ export function ProfileAndSettings({
                   className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
                 />
               </label>
+            </div>
+
+            {/* Browser Push Notifications — explicit opt-in */}
+            <div className="p-4 rounded-2xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/60 dark:bg-indigo-950/20 space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <p className="font-sans text-xs font-bold text-slate-800 dark:text-slate-100">ئاگادارکردنەوە لەسەر ئامێر</p>
+                  <p className="font-sans text-[11px] text-slate-600 dark:text-slate-400 mt-1">
+                    بیرخستنەوەی وانەکان لە وێبگەڕدا، تەنانەت کاتێک پەڕەی زانا داخراوە. تەنها بە مۆڵەتی خۆت چالاک دەبێت.
+                  </p>
+                </div>
+                <span className={pushEnabled ? "text-emerald-600 dark:text-emerald-400 text-[11px] font-bold" : "text-slate-500 text-[11px] font-bold"}>
+                  {pushEnabled ? "چالاکە" : "ناچالاکە"}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={pushEnabled ? handleDisablePush : handleEnablePush}
+                disabled={pushBusy || !effectiveUid}
+                className={`w-full sm:w-auto px-4 py-2 rounded-xl text-xs font-bold transition disabled:opacity-50 cursor-pointer ${pushEnabled ? "bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200" : "bg-indigo-600 hover:bg-indigo-700 text-white"}`}
+              >
+                {pushBusy ? "تکایە چاوەڕێ بکە..." : pushEnabled ? "ناچالاککردنی ئاگادارییەکانی ئامێر" : "چالاککردنی ئاگادارییەکانی ئامێر"}
+              </button>
+              {pushMessage && <p role="status" className="text-[11px] text-slate-600 dark:text-slate-300">{pushMessage}</p>}
             </div>
 
             {/* Quiet Hours & Timing */}
