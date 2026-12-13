@@ -67,6 +67,7 @@ interface StoredPreference {
   weak_concept_enabled: number;
   assessment_enabled: number;
   system_enabled: number;
+  marketing_enabled: number;
   updated_at: number;
 }
 
@@ -144,7 +145,8 @@ function createMockD1(preseeded: StoredNotification[] = [], preseededPrefs: Stor
               next_best_action_enabled: params[6] as number, deadlines_enabled: params[7] as number,
               task_recovery_enabled: params[8] as number, achievements_enabled: params[9] as number,
               weak_concept_enabled: params[10] as number, assessment_enabled: params[11] as number,
-              system_enabled: params[12] as number, updated_at: params[13] as number,
+              system_enabled: params[12] as number, marketing_enabled: params[13] as number,
+              updated_at: params[14] as number,
             };
             if (idx >= 0) prefs[idx] = row; else prefs.push(row);
             return { meta: { changes: 1 } };
