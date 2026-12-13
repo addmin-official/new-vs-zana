@@ -93,6 +93,7 @@ export async function sendFcmWebPush(
 
   try {
     const accessToken = await createAccessToken(env);
+    const targetUrl = new URL(input.link || "/", "https://zana-ai.tech").href;
     const response = await fetch(
       `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`,
       {
@@ -109,12 +110,12 @@ export async function sendFcmWebPush(
             data: {
               title: input.title,
               body: input.body,
-              url: input.link || "/",
+              url: targetUrl,
               tag: input.tag || "zana-notification",
             },
             webpush: {
               headers: { TTL: "3600", Urgency: "normal" },
-              fcmOptions: { link: input.link || "/" },
+              fcmOptions: { link: targetUrl },
             },
           },
         }),
