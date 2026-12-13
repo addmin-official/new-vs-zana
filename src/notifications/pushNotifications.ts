@@ -249,7 +249,6 @@ export async function requestFCMNotificationPermission(
           badge: "/icons/icon-192x192.png",
           tag: payload.data?.tag || "zana-notification",
           data: { url: payload.data?.url || "/" },
-          renotify: false,
         });
       });
       foregroundMessageHandlerAttached = true;
