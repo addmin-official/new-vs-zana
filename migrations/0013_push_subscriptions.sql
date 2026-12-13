@@ -32,3 +32,8 @@ CREATE TABLE IF NOT EXISTS notification_campaigns (
 );
 CREATE INDEX IF NOT EXISTS idx_notification_campaigns_created
   ON notification_campaigns(created_at DESC);
+
+
+-- Separate opt-in for product updates and subscription offers.
+ALTER TABLE notification_preferences
+  ADD COLUMN marketing_enabled INTEGER NOT NULL DEFAULT 0;
