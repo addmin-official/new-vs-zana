@@ -50,7 +50,7 @@ Do not apply the migration automatically as part of a routine Worker deployment.
 
 ## Scheduling
 
-The Worker Cron is changed from hourly to every 15 minutes. Existing commission release remains idempotent and continues to run on each invocation. Daily reminders are sent once per student per Baghdad calendar day, in the first 15-minute slot at or after the configured reminder time. Quiet hours are checked in the same timezone.
+The Worker Cron is changed from hourly to every 15 minutes. Existing commission release remains idempotent and continues to run on each invocation. Daily study reminders are sent once per device per Baghdad calendar day, in the first 15-minute slot at or after the configured reminder time. Trial-expiry reminders are sent approximately 24 hours and 2 hours before the trial ends, only when the student explicitly enables marketing messages; each stage is deduplicated per student and trial. Both reminder types enforce the student's quiet hours in the same timezone.
 
 ## Campaign audience rules
 
