@@ -43,7 +43,11 @@ export function createMockFirebaseIdToken(user: TestAuthUser): string {
   return `${header}.${payload}.${signature}`;
 }
 
-export async function setupAuthenticatedTestRoutes(page: Page, user: TestAuthUser): Promise<string> {
+export async function setupAuthenticatedTestRoutes(
+  page: Page,
+  user: TestAuthUser,
+  subscriptionOverride: Record<string, unknown> = {}
+): Promise<string> {
   const mockIdToken = createMockFirebaseIdToken(user);
   const mockRefreshToken = `e2e-refresh-${user.uid}`;
 
@@ -158,9 +162,15 @@ export async function setupAuthenticatedTestRoutes(page: Page, user: TestAuthUse
       body: JSON.stringify({
         ok: true,
         status: "active",
-        active: true,
-        isBlocked: false,
-        daysRemaining: 30,
+        trial_started_at: Date.now() - 1000,
+        trial_ends_at: Date.now() + 30 * 24 * 60 * 60 * 1000,
+        plan_id: "e2e-paid",
+        days_remaining: 30,
+        server_time: Date.now(),
+        trial_active: false,
+        subscription_active: true,
+        is_expired: false,
+        ...subscriptionOverride,
         userId: user.uid,
       }),
     });
@@ -194,8 +204,12 @@ export async function setupAuthenticatedTestRoutes(page: Page, user: TestAuthUse
   return mockIdToken;
 }
 
-export async function loginAsTestUser(page: Page, user: TestAuthUser): Promise<void> {
-  await setupAuthenticatedTestRoutes(page, user);
+export async function loginAsTestUser(
+  page: Page,
+  user: TestAuthUser,
+  subscriptionOverride: Record<string, unknown> = {}
+): Promise<void> {
+  await setupAuthenticatedTestRoutes(page, user, subscriptionOverride);
   await page.goto("/login");
 
   const emailInput = page.locator("input[type='email']").first();
