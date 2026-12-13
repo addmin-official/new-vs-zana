@@ -5908,8 +5908,8 @@ export default {
                 np.quiet_hours_end AS quietEnd,
                 np.plan_reminders_enabled AS planRemindersEnabled
          FROM push_subscriptions ps
-         JOIN notification_preferences np ON np.student_id = ps.student_id
-         WHERE ps.enabled = 1 AND np.plan_reminders_enabled = 1`
+         LEFT JOIN notification_preferences np ON np.student_id = ps.student_id
+         WHERE ps.enabled = 1 AND COALESCE(np.plan_reminders_enabled, 1) = 1`
       ).all<{
         id: string; studentId: string; token: string; lastReminderDate: string | null;
         reminderTime: string; quietStart: string; quietEnd: string; planRemindersEnabled: number;
