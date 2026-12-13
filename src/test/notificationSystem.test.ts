@@ -123,6 +123,7 @@ test("Notification Service - Read tracking and preferences management", async ()
 
   const defaultPrefs = DEFAULT_NOTIFICATION_PREFERENCES(studentId);
   assert.strictEqual(defaultPrefs.inAppEnabled, true);
+  assert.strictEqual(defaultPrefs.marketingEnabled, false);
   assert.strictEqual(defaultPrefs.dailyReminderTime, "18:00");
   assert.strictEqual(defaultPrefs.quietHoursStart, "22:00");
   assert.strictEqual(defaultPrefs.quietHoursEnd, "07:00");
