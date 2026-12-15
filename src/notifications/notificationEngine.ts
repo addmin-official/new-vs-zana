@@ -115,14 +115,12 @@ export class NotificationEngine {
    * Called from initialize() after userId is set.
    */
   private async scheduleTrialReminders(userId: string): Promise<void> {
-    const { getTrialInfo } = await import('../auth/trialService.ts');
-    const { getFirebaseAuth } = await import('../services/firebase.ts');
+    const { getSubscriptionStatus } = await import('../services/subscriptionService.ts');
+    const { getTrialReminderWindow } = await import('./trialReminder.ts');
 
-    const auth = getFirebaseAuth();
-    const email = auth?.currentUser?.email || undefined;
-    const trial = await getTrialInfo(userId, email);
-
-    if (trial.status !== 'trial_active') return;
+    const subscription = await getSubscriptionStatus(userId);
+    const trial = getTrialReminderWindow(subscription);
+    if (!trial) return;
 
     // Show "1 day remaining" reminder
     if (trial.daysRemaining === 1 && trial.hoursRemaining > 0) {
