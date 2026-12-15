@@ -739,7 +739,21 @@ async function enforceWorkerWriteRateLimit(
   maxRequests: number, windowSeconds: number,
 ): Promise<Response | null> {
   try {
-    await enforceAuthenticatedWriteRateLimit(env as unknown as Record<string, unknown>, scope, userId,
+    const runtimeEnv = typeof process !== "undefined" ? (process.env?.ZANA_ENV || process.env?.NODE_ENV) : undefined;
+    const configuredEnv = (env as unknown as { ZANA_ENV?: string }).ZANA_ENV;
+    const hostname = new URL(request.url).hostname.toLowerCase();
+    const isProductionHost = hostname === "zana-ai.tech" || hostname.endsWith(".zana-ai.tech") || hostname === "zana.idggov.tech";
+    const isStagingHost = hostname === "new-vs-zana.zana-platform.workers.dev" || hostname.includes("staging");
+    const effectiveEnv = runtimeEnv === "test"
+      ? "test"
+      : isProductionHost
+        ? "production"
+        : isStagingHost
+          ? "staging"
+          : configuredEnv || runtimeEnv || "development";
+    const rateLimitEnv = Object.create(env) as Record<string, unknown>;
+    rateLimitEnv.ZANA_ENV = effectiveEnv;
+    await enforceAuthenticatedWriteRateLimit(rateLimitEnv, scope, userId,
       request.headers.get("CF-Connecting-IP") || request.headers.get("x-forwarded-for"),
       { maxRequests, windowSeconds });
     return null;
