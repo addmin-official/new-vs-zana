@@ -878,7 +878,7 @@ describe("ZANA PATCH 001 — Teacher Partnership & Revenue Sharing", () => {
       env
     );
     assert.equal(receiptApproveRes.status, 200);
-    const receiptJson = (await receiptApproveRes.json()) as { ok: boolean; commissionCreated?: boolean };
+    const receiptJson = (await receiptApproveRes.json()) as { ok: boolean; commissionCreated?: boolean; commissionRetryable?: boolean };
     assert.equal(receiptJson.commissionCreated, true);
     assert.equal(receiptJson.commissionRetryable, false);
 
