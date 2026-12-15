@@ -880,6 +880,23 @@ describe("ZANA PATCH 001 — Teacher Partnership & Revenue Sharing", () => {
     assert.equal(receiptApproveRes.status, 200);
     const receiptJson = (await receiptApproveRes.json()) as { ok: boolean; commissionCreated?: boolean };
     assert.equal(receiptJson.commissionCreated, true);
+    assert.equal(receiptJson.commissionRetryable, false);
+
+    // Admin replay is idempotent: the approved receipt cannot create a second ledger row.
+    const replayRes = await worker.fetch(
+      new Request("https://zana.idggov.tech/api/admin/commissions/replay", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ receiptId: "rcpt_e2e_1" }),
+      }),
+      env
+    );
+    assert.equal(replayRes.status, 200);
+    const replayJson = (await replayRes.json()) as { ok: boolean; created: boolean; reason?: string };
+    assert.equal(replayJson.ok, true);
+    assert.equal(replayJson.created, false);
+    assert.equal(replayJson.reason, "duplicate_payment_id");
+    assert.equal(store.commission_ledger.filter((entry) => entry.payment_id === "rcpt_e2e_1").length, 1);
 
     // Teacher dashboard masks phone number
     const meRes = await worker.fetch(
