@@ -6,6 +6,15 @@ on:
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      confirm_deploy:
+        description: "Select DEPLOY to publish Firebase Live Hosting, or DRY_RUN_ONLY to build and verify without deploying"
+        type: choice
+        required: true
+        default: "DRY_RUN_ONLY"
+        options:
+          - "DRY_RUN_ONLY"
+          - "DEPLOY"
 
 permissions:
   contents: read
@@ -59,8 +68,9 @@ jobs:
           npm run verify:pwa
           echo "Verified dist/client build artifacts and PWA service worker."
 
+      # Artifact is only needed for an explicitly confirmed live deploy.
       - name: Upload Built Client Artifacts
-        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.inputs.confirm_deploy == 'DEPLOY'
         uses: actions/upload-artifact@v4
         with:
           name: firebase-client-dist
@@ -69,7 +79,9 @@ jobs:
   deploy-firebase:
     name: Deploy to Firebase Live Hosting
     needs: build-client
-    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    # Ordinary pushes and pull requests must not publish live hosting.
+    # Matches Cloudflare Worker protection: explicit workflow_dispatch + confirm_deploy=DEPLOY on main.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.event.inputs.confirm_deploy == 'DEPLOY'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -93,7 +105,7 @@ jobs:
           test -f dist/client/index.html
           test -f dist/client/sw.js
 
-      # Production Live Deploy strictly from trusted main branch
+      # Production Live Deploy strictly from an explicit confirmed dispatch on main
       - name: Deploy to Firebase Production Hosting
         if: env.FIREBASE_SERVICE_ACCOUNT != ''
         uses: FirebaseExtended/action-hosting-deploy@v0
@@ -108,7 +120,7 @@ jobs:
         run: |
           echo "::notice title=Firebase Hosting Skipped::FIREBASE_SERVICE_ACCOUNT secret is not configured in repository settings. Production assets are served via Cloudflare Workers (zana-ai.tech)."
 
-      # Lighthouse CI Audit Gate (main branch only)
+      # Lighthouse CI Audit Gate (confirmed live deploy only)
       - name: Run Lighthouse CI Performance Audit
         if: env.FIREBASE_SERVICE_ACCOUNT != ''
         uses: treosh/lighthouse-ci-action@v12
