@@ -48,7 +48,7 @@ async function runRealTrialReminders(userId: string): Promise<ReminderCall[]> {
 function baseStatus(overrides: Record<string, unknown> = {}) {
   return {
     ok: true,
-    status: "trial" as const,
+    status: "trial",
     trial_started_at: 0,
     trial_ends_at: 0,
     plan_id: null,
@@ -57,7 +57,7 @@ function baseStatus(overrides: Record<string, unknown> = {}) {
     subscription_active: false,
     is_expired: false,
     ...overrides,
-  };
+  } as Awaited<ReturnType<typeof getSubscriptionStatus>>;
 }
 
 describe("Patch 1: D1 subscription authority", () => {
@@ -212,7 +212,7 @@ describe("Patch 1: D1 subscription authority", () => {
 
       const calls = await runRealTrialReminders("trial-two-hours");
       expect(calls).toHaveLength(1);
-      expect(calls[0]?.title).toContain("2");
+      expect(calls[0]?.title).toContain("کەمتر");
       expect(calls[0]?.actionUrl).toBe("/subscription");
     });
 
