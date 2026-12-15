@@ -142,7 +142,7 @@ export class NotificationEngine {
         type: 'study_reminder',
         title: '🔔 کەمتر لە ٢ کاتژمێر ماوە!',
         message: 'کاتی تاقیکردنەوەت نزیکی کۆتاییە. '
-          + 'دوای ئەوە ژمارەی پرسیارەکانت سنووردار دەبێت.',
+          + 'دوای ئەوە بۆ بەردەوامبوون پێویستە بەشداربوونت چالاک بێت.',
         icon: '🔔',
         actionUrl: '/subscription',
         actionLabel: 'بەشداربوون',
