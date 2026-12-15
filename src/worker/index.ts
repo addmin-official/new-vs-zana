@@ -57,7 +57,7 @@ import {
   type DurableObjectNamespaceLike,
 } from "../core/brain/durable/AdminCommandCoordinator.ts";
 import { AdminD1Repository, type D1DatabaseLike } from "../core/brain/storage/AdminD1Repository.ts";
-import { enforceAiRateLimit, enforceReferralValidateRateLimit } from "../server/middleware/rateLimiter.ts";
+import { enforceAiRateLimit, enforceReferralValidateRateLimit, enforceAuthenticatedWriteRateLimit } from "../server/middleware/rateLimiter.ts";
 import { verifyAuthWorker, type AuthenticatedUser } from "../server/middleware/authMiddleware.ts";
 import { isSyntheticPlaceholderEmail, resolveVerifiedSubscriptionEmail, sanitizeVerifiedSubscriptionEmail } from "../server/auth/verifiedEmail.ts";
 import { applySecurityHeaders } from "../server/middleware/security.ts";
@@ -732,6 +732,26 @@ function withRateLimitHeaders(responseHeaders: Headers, retryAfterSeconds = "360
   const headers = new Headers(responseHeaders);
   headers.set("Retry-After", retryAfterSeconds);
   return headers;
+}
+
+async function enforceWorkerWriteRateLimit(
+  env: Env, request: Request, scope: string, userId: string, responseHeaders: Headers,
+  maxRequests: number, windowSeconds: number,
+): Promise<Response | null> {
+  try {
+    await enforceAuthenticatedWriteRateLimit(env as unknown as Record<string, unknown>, scope, userId,
+      request.headers.get("CF-Connecting-IP") || request.headers.get("x-forwarded-for"),
+      { maxRequests, windowSeconds });
+    return null;
+  } catch (error: unknown) {
+    const limited = (error as Error)?.message === "RATE_LIMIT_EXCEEDED";
+    const headers = limited ? withRateLimitHeaders(responseHeaders, String(windowSeconds)) : new Headers(responseHeaders);
+    return new Response(JSON.stringify({
+      ok: false,
+      error: limited ? "RATE_LIMIT_EXCEEDED" : "RATE_LIMIT_BACKEND_ERROR",
+      detail: limited ? "داواکارییەکانت زۆر بوون. تکایە کەمێک چاوەڕێ بکە و دووبارە هەوڵ بدەرەوە." : "خزمەتگوزاری سنووردانانی داواکاری لەم کاتەدا بەردەست نییە. تکایە دواتر هەوڵ بدەرەوە.",
+    }), { status: limited ? 429 : 503, headers });
+  }
 }
 
 async function getWorkerAuthenticatedStudent(req: Request, env: Env): Promise<AuthenticatedUser> {
@@ -5002,6 +5022,8 @@ export default {
         }
         const authResult = await verifyAuthWorker(request, env, responseHeaders);
         if (authResult instanceof Response) return authResult;
+        const rateLimitResponse = await enforceWorkerWriteRateLimit(env, request, "referral_attribute", authResult.user.uid, responseHeaders, 10, 3600);
+        if (rateLimitResponse) return rateLimitResponse;
         try {
           const body = (await request.json().catch(() => ({}))) as {
             referralCode?: string;
@@ -5071,6 +5093,8 @@ export default {
         }
         const authResult = await verifyAuthWorker(request, env, responseHeaders);
         if (authResult instanceof Response) return authResult;
+        const rateLimitResponse = await enforceWorkerWriteRateLimit(env, request, "partner_register", authResult.user.uid, responseHeaders, 3, 86400);
+        if (rateLimitResponse) return rateLimitResponse;
         try {
           const body = (await request.json().catch(() => ({}))) as {
             displayName?: string;
@@ -5140,6 +5164,8 @@ export default {
         }
         const authResult = await verifyAuthWorker(request, env, responseHeaders);
         if (authResult instanceof Response) return authResult;
+        const rateLimitResponse = await enforceWorkerWriteRateLimit(env, request, "partner_payout_request", authResult.user.uid, responseHeaders, 5, 3600);
+        if (rateLimitResponse) return rateLimitResponse;
         try {
           const body = (await request.json().catch(() => ({}))) as {
             amount?: number;
