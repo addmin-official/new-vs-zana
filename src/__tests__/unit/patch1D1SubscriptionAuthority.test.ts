@@ -202,10 +202,10 @@ describe("Patch 1: D1 subscription authority", () => {
       expect(calls[0]?.force).toBe(true);
     });
 
-    it("schedules the two-hour reminder only when fewer than two hours remain", async () => {
+    it("schedules the final-two-hours reminder when D1 rounds a 90-minute remainder up to 1 day", async () => {
       getStatus.mockResolvedValue(
         baseStatus({
-          days_remaining: 0,
+          days_remaining: 1,
           time_remaining_ms: 90 * 60 * 1000,
         })
       );
@@ -214,6 +214,18 @@ describe("Patch 1: D1 subscription authority", () => {
       expect(calls).toHaveLength(1);
       expect(calls[0]?.title).toContain("کەمتر");
       expect(calls[0]?.actionUrl).toBe("/subscription");
+    });
+
+    it("does not schedule the final-two-hours reminder when exactly two hours remain", async () => {
+      getStatus.mockResolvedValue(
+        baseStatus({
+          days_remaining: 1,
+          time_remaining_ms: 2 * 60 * 60 * 1000,
+        })
+      );
+
+      const calls = await runRealTrialReminders("trial-exactly-two-hours");
+      expect(calls).toEqual([]);
     });
 
     it("does not schedule for an expired D1 trial", async () => {
