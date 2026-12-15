@@ -3605,6 +3605,7 @@ export default {
             let commissionResult: { created: boolean; reason?: string; ledgerEntry?: unknown } = {
               created: false,
             };
+            let commissionProcessingFailed = false;
             try {
               commissionResult = await processVerifiedPaymentCommission(env.DB, {
                 paymentId: receiptId,
@@ -3614,7 +3615,14 @@ export default {
                 verifiedAt: now,
               });
             } catch (commErr) {
-              console.warn("[Worker] Commission processing notice:", commErr);
+              commissionProcessingFailed = true;
+              commissionResult = { created: false, reason: "processing_failed" };
+              console.warn("[COMMISSION_PROCESSING_FAILED]", JSON.stringify({
+                event: "commission_processing_failed",
+                paymentId: receiptId,
+                studentId: receipt.user_id,
+                errorName: commErr instanceof Error ? commErr.name : "UnknownError",
+              }));
             }
 
             // In-app student notification (schema-compliant, non-blocking for approval)
@@ -3642,6 +3650,8 @@ export default {
                 ok: true,
                 message: `پسوولەی (${receiptId}) پەسەندکرا و هەژماری (${receipt.user_id}) بۆ ماوەی (${planId === "yearly" ? "ساڵانە" : "مانگانە"}) تا ${new Date(endsAt).toLocaleDateString("en-GB")} کرا بە Active.`,
                 commissionCreated: commissionResult.created,
+                commissionReason: commissionResult.reason || null,
+                commissionRetryable: commissionProcessingFailed,
               }),
               { status: 200, headers: responseHeaders }
             );
@@ -3679,6 +3689,48 @@ export default {
         }
       }
 
+
+      // POST /api/admin/commissions/replay — safely retry commission processing for an approved receipt.
+      if (pathname === "/api/admin/commissions/replay" && request.method === "POST") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ ok: false, error: "DATABASE_UNAVAILABLE" }), { status: 503, headers: responseHeaders });
+        }
+        try {
+          const body = (await request.json().catch(() => ({}))) as { receiptId?: string };
+          const receiptId = body.receiptId?.trim();
+          if (!receiptId || receiptId.length > 128) {
+            return new Response(JSON.stringify({ ok: false, error: "INVALID_RECEIPT_ID" }), { status: 400, headers: responseHeaders });
+          }
+          const receipt = await env.DB.prepare(
+            "SELECT id, user_id, plan_id, status, reviewed_at FROM payment_receipts WHERE id = ?"
+          ).bind(receiptId).first<{ id: string; user_id: string; plan_id: string; status: string; reviewed_at?: number | null }>();
+          if (!receipt) return new Response(JSON.stringify({ ok: false, error: "RECEIPT_NOT_FOUND" }), { status: 404, headers: responseHeaders });
+          if (receipt.status !== "approved") {
+            return new Response(JSON.stringify({ ok: false, error: "RECEIPT_NOT_APPROVED" }), { status: 409, headers: responseHeaders });
+          }
+          try {
+            const result = await processVerifiedPaymentCommission(env.DB, {
+              paymentId: receipt.id,
+              studentId: receipt.user_id,
+              subscriptionId: receipt.user_id,
+              planId: receipt.plan_id === "yearly" ? "yearly" : "monthly",
+              verifiedAt: receipt.reviewed_at || Date.now(),
+            });
+            return new Response(JSON.stringify({
+              ok: true, paymentId: receipt.id, created: result.created, reason: result.reason || null,
+            }), { status: 200, headers: responseHeaders });
+          } catch (commissionError) {
+            console.warn("[COMMISSION_REPLAY_FAILED]", JSON.stringify({
+              event: "commission_replay_failed", paymentId: receipt.id, studentId: receipt.user_id,
+              errorName: commissionError instanceof Error ? commissionError.name : "UnknownError",
+            }));
+            return new Response(JSON.stringify({ ok: false, error: "COMMISSION_REPLAY_FAILED", retryable: true }), { status: 503, headers: responseHeaders });
+          }
+        } catch (dbError) {
+          console.error("[COMMISSION_REPLAY_DATABASE_ERROR]", dbError instanceof Error ? dbError.name : "UnknownError");
+          return new Response(JSON.stringify({ ok: false, error: "DATABASE_ERROR" }), { status: 500, headers: responseHeaders });
+        }
+      }
       // ==========================================
       // ADMIN TEACHER PARTNERSHIP & PAYOUT ROUTES
       // ==========================================
