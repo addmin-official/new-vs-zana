@@ -1,9 +1,17 @@
 /**
- * ZANA Trial Period Service
- * 
- * New students get 3 days FREE access.
- * After trial: restricted to 2 AI queries/day until subscription.
- * Admin (addmin.official.idg@gmail.com) is NEVER restricted.
+ * ZANA Trial Period Service — Firestore display metadata only
+ *
+ * AUTHORITATIVE ENTITLEMENT: Cloudflare D1 `subscriptions` table, enforced by
+ * Worker `checkSubscription` / `verifyEntitlementWorker` and client
+ * `getSubscriptionStatus` → GET /api/subscription/status.
+ *
+ * Firestore fields written here (subscriptionStatus, trialStartedAt,
+ * trialExpiresAt, queriesUsedToday) are NON-AUTHORITATIVE display/profile
+ * metadata for compatibility with existing profile documents and local UI
+ * helpers. They MUST NOT grant or deny protected feature access.
+ *
+ * New students still get trial timestamps written on first profile creation
+ * for display continuity; gating decisions always use D1.
  */
 
 import {
@@ -13,29 +21,38 @@ import { getFirestoreDb } from '../services/firebase.ts'
 import { ADMIN_EMAIL } from '../auth/roles.ts'
 
 export const TRIAL_DAYS = 3
-export const TRIAL_DAILY_LIMIT_AFTER = 2  // queries/day after trial ends
+/** Historical constant; post-trial access is controlled by D1 entitlement, not this limit. */
+export const TRIAL_DAILY_LIMIT_AFTER = 2
 
 export type SubscriptionStatus =
-  | 'trial_active'       // within 3 days
-  | 'trial_expired'      // trial ended, no subscription
-  | 'subscribed'         // paid subscriber
+  | 'trial_active'       // within 3 days (Firestore display only)
+  | 'trial_expired'      // trial ended, no subscription (Firestore display only)
+  | 'subscribed'         // paid subscriber (Firestore display only)
   | 'admin'              // unlimited, never restricted
 
 export interface TrialInfo {
   status: SubscriptionStatus
   trialStartedAt: Date | null
   trialExpiresAt: Date | null
-  daysRemaining: number         // 0 if expired
-  hoursRemaining: number        // for last-day display
+  daysRemaining: number
+  hoursRemaining: number
   isExpired: boolean
   queriesUsedToday: number
   dailyLimitAfterTrial: number
-  canQuery: boolean             // false when trial expired + limit reached
+  /**
+   * @deprecated Do not use for access control. Protected features must use
+   * D1-backed `getSubscriptionStatus` / Worker `verifyEntitlementWorker`.
+   * Retained for display compatibility only.
+   */
+  canQuery: boolean
 }
 
 /**
- * Initialize trial when student first registers.
- * Called once from createUserDocumentIfMissing.
+ * Initialize Firestore trial timestamps when a student first registers.
+ * Called from userProfileService after profile creation.
+ *
+ * Does NOT authorize API access — D1 subscription rows are created by Worker
+ * registration/trial routes.
  */
 export async function initializeTrial(
   uid: string,
@@ -44,7 +61,6 @@ export async function initializeTrial(
   const db = getFirestoreDb()
   if (!db || !uid) return
 
-  // Admin is never on trial
   if (email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) return
 
   const userRef = doc(db, 'users', uid)
@@ -57,7 +73,6 @@ export async function initializeTrial(
       : { email }
     : {}
 
-  // Only set trial dates if not already initialized
   if (snap.exists() && snap.data().trialStartedAt) {
     if (email && (!snap.data().email && !snap.data().phoneNumber)) {
       await setDoc(userRef, emailPayload, { merge: true }).catch(() => {})
@@ -74,18 +89,20 @@ export async function initializeTrial(
     trialStartedAt: Timestamp.fromDate(now),
     trialExpiresAt: Timestamp.fromDate(expiresAt),
     queriesUsedToday: 0,
-    queriesResetDate: now.toISOString().split('T')[0],  // 'YYYY-MM-DD'
+    queriesResetDate: now.toISOString().split('T')[0],
     updatedAt: serverTimestamp(),
   }
 
   await updateDoc(userRef, trialData).catch(async () => {
-    // If updateDoc fails (doc might not exist yet), try setDoc merge
     await setDoc(userRef, trialData, { merge: true })
   })
 }
 
 /**
- * Get current trial/subscription status for a student.
+ * Read Firestore trial display metadata for a student.
+ *
+ * NOT authoritative for entitlement. Prefer `getSubscriptionStatus` from
+ * `subscriptionService.ts` (D1) for any access or paywall decision.
  */
 export async function getTrialInfo(
   uid: string,
@@ -103,7 +120,6 @@ export async function getTrialInfo(
     canQuery: true,
   }
 
-  // Admin: unlimited
   if (email?.toLowerCase() === ADMIN_EMAIL.toLowerCase()) {
     return { ...defaultInfo, status: 'admin', daysRemaining: 999 }
   }
@@ -119,7 +135,6 @@ export async function getTrialInfo(
     const now = new Date()
     const today = now.toISOString().split('T')[0]
 
-    // Parse trial dates
     const trialStartedAt = data.trialStartedAt instanceof Timestamp
       ? data.trialStartedAt.toDate()
       : data.trialStartedAt ? new Date(data.trialStartedAt) : null
@@ -128,22 +143,18 @@ export async function getTrialInfo(
       ? data.trialExpiresAt.toDate()
       : data.trialExpiresAt ? new Date(data.trialExpiresAt) : null
 
-    // Check subscription status
     const dbStatus = data.subscriptionStatus as SubscriptionStatus || 'trial_active'
     if (dbStatus === 'subscribed') {
       return { ...defaultInfo, status: 'subscribed', daysRemaining: 999 }
     }
 
-    // Check if trial is still active
     const isExpired = trialExpiresAt ? now > trialExpiresAt : false
     const msRemaining = trialExpiresAt ? Math.max(0, trialExpiresAt.getTime() - now.getTime()) : 0
     const hoursRemaining = Math.floor(msRemaining / (1000 * 60 * 60))
     const daysRemaining = Math.floor(msRemaining / (1000 * 60 * 60 * 24))
 
-    // Reset daily query counter if new day
     let queriesUsedToday = data.queriesUsedToday || 0
     if (data.queriesResetDate !== today) {
-      // New day — reset counter in background
       updateDoc(doc(db, 'users', uid), {
         queriesUsedToday: 0,
         queriesResetDate: today,
@@ -153,7 +164,7 @@ export async function getTrialInfo(
 
     const status: SubscriptionStatus = isExpired ? 'trial_expired' : 'trial_active'
 
-    // Can query: trial active = yes; trial expired = only if under daily limit
+    // Display-only field; must not be used for protected-route access control.
     const canQuery = !isExpired ||
       queriesUsedToday < TRIAL_DAILY_LIMIT_AFTER
 
@@ -175,25 +186,20 @@ export async function getTrialInfo(
 }
 
 /**
- * Increment today's query count (called after each AI query).
+ * @deprecated Non-gating no-op for compatibility.
+ *
+ * Historical helper that incremented Firestore queriesUsedToday. It is not
+ * used for Worker or AppShell entitlement (D1 is authoritative). Retained so
+ * any residual dynamic imports do not throw; performs no access-control side
+ * effects required for feature unlock.
  */
-export async function incrementQueryCount(uid: string): Promise<void> {
-  const db = getFirestoreDb()
-  if (!db || !uid) return
-
-  const today = new Date().toISOString().split('T')[0]
-  try {
-    const snap = await getDoc(doc(db, 'users', uid))
-    const current = snap.data()?.queriesUsedToday || 0
-    await updateDoc(doc(db, 'users', uid), {
-      queriesUsedToday: current + 1,
-      queriesResetDate: today,
-    })
-  } catch { /* non-blocking */ }
+export async function incrementQueryCount(_uid: string): Promise<void> {
+  // Intentionally empty: D1 entitlement does not use Firestore query counters.
+  return
 }
 
 /**
- * Kurdish trial status label for UI display.
+ * Kurdish trial status label for UI display (Firestore metadata only).
  */
 export function getTrialStatusLabel(info: TrialInfo): string {
   if (info.status === 'admin') return 'بەڕێوەبەر — بێ سنور'
