@@ -1,9 +1,19 @@
 /**
- * ZANA Trial Period Service
- * 
- * New students get 3 days FREE access.
- * After trial: restricted to 2 AI queries/day until subscription.
- * Admin (addmin.official.idg@gmail.com) is NEVER restricted.
+ * ZANA Trial Period Service (Firestore display metadata only)
+ *
+ * AUTHORITATIVE ENTITLEMENT is D1 via Worker:
+ *   - checkSubscription / verifyEntitlementWorker
+ *   - GET /api/subscription/status (client: getSubscriptionStatus)
+ *
+ * Firestore trial fields (trialStartedAt, trialExpiresAt, queriesUsedToday,
+ * subscriptionStatus on users/{uid}) are NON-AUTHORITATIVE display metadata
+ * for profile/UI compatibility only. They MUST NOT grant or deny backend
+ * access to protected features (chat, assessment, study, learning, etc.).
+ *
+ * initializeTrial still writes trial timestamps for display/profile
+ * compatibility when a student first registers.
+ *
+ * Admin (addmin.official.idg@gmail.com) is NEVER restricted on the backend.
  */
 
 import {
@@ -85,7 +95,10 @@ export async function initializeTrial(
 }
 
 /**
- * Get current trial/subscription status for a student.
+ * Get current trial/subscription status for a student from Firestore.
+ *
+ * DISPLAY / PROFILE ONLY. Do not use canQuery or status from this function
+ * to gate protected features. Use getSubscriptionStatus (D1) instead.
  */
 export async function getTrialInfo(
   uid: string,
@@ -175,21 +188,18 @@ export async function getTrialInfo(
 }
 
 /**
- * Increment today's query count (called after each AI query).
+ * @deprecated Non-gating no-op.
+ *
+ * Previously incremented Firestore queriesUsedToday for client-side display.
+ * Access control is enforced exclusively by D1 (Worker checkSubscription /
+ * verifyEntitlementWorker and /api/subscription/status). There are no remaining
+ * production callers that use this as an access-control mechanism.
+ *
+ * Retained as a deprecated stub for interface compatibility; does not write
+ * to Firestore and does not affect entitlement.
  */
-export async function incrementQueryCount(uid: string): Promise<void> {
-  const db = getFirestoreDb()
-  if (!db || !uid) return
-
-  const today = new Date().toISOString().split('T')[0]
-  try {
-    const snap = await getDoc(doc(db, 'users', uid))
-    const current = snap.data()?.queriesUsedToday || 0
-    await updateDoc(doc(db, 'users', uid), {
-      queriesUsedToday: current + 1,
-      queriesResetDate: today,
-    })
-  } catch { /* non-blocking */ }
+export async function incrementQueryCount(_uid: string): Promise<void> {
+  // Intentionally a no-op. Do not use for access control.
 }
 
 /**

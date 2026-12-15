@@ -111,26 +111,50 @@ export class NotificationEngine {
   }
 
   /**
-   * Schedule trial expiry reminders.
+   * Schedule trial expiry reminders using D1-backed subscription status.
    * Called from initialize() after userId is set.
+   *
+   * Authoritative source: getSubscriptionStatus → /api/subscription/status (D1).
+   * Firestore trial fields are not used for entitlement or reminder gating.
+   * Active paid subscribers must not receive trial-expiry reminders.
+   * Failures of the status API only skip trial reminders; other notifications continue.
    */
   private async scheduleTrialReminders(userId: string): Promise<void> {
-    const { getTrialInfo } = await import('../auth/trialService.ts');
-    const { getFirebaseAuth } = await import('../services/firebase.ts');
+    const { getSubscriptionStatus } = await import('../services/subscriptionService.ts');
 
-    const auth = getFirebaseAuth();
-    const email = auth?.currentUser?.email || undefined;
-    const trial = await getTrialInfo(userId, email);
+    let status;
+    try {
+      status = await getSubscriptionStatus(userId);
+    } catch {
+      // Do not disable unrelated notifications if status fetch fails.
+      return;
+    }
 
-    if (trial.status !== 'trial_active') return;
+    // Only remind users who are still on an active trial (D1).
+    // Paid active subscribers and expired/unavailable states get no trial reminder.
+    if (!status?.ok || status.is_expired !== false) return;
+    if (status.status !== 'trial' || status.trial_active !== true) return;
+    if (status.subscription_active === true) return;
+
+    const daysRemaining = typeof status.days_remaining === 'number' ? status.days_remaining : -1;
+    // Prefer the exact D1 remainder. The rounded-up days_remaining value can
+    // still be 1 during the final two hours of an active trial.
+    const timeRemainingMs =
+      typeof status.time_remaining_ms === 'number'
+        ? status.time_remaining_ms
+        : typeof status.trial_ends_at === 'number' && typeof status.server_time === 'number'
+          ? Math.max(0, status.trial_ends_at - status.server_time)
+          : -1;
+    const hoursRemaining =
+      timeRemainingMs >= 0 ? Math.floor(timeRemainingMs / (1000 * 60 * 60)) : -1;
 
     // Show "1 day remaining" reminder
-    if (trial.daysRemaining === 1 && trial.hoursRemaining > 0) {
+    if (daysRemaining === 1 && timeRemainingMs > 2 * 60 * 60 * 1000) {
       await this.addNotification(userId, {
         type: 'study_reminder',
         title: '⏰ ئەمڕۆ کۆتا ڕۆژی تاقیکردنەوەیە!',
         message: `کاتی تاقیکردنەوەی خۆڕایت ئەمڕۆ کۆتادەبێت. `
-          + `${trial.hoursRemaining} کاتژمێرت ماوە. ئەمڕۆ بەردەوام بیخوێنە!`,
+          + `${hoursRemaining} کاتژمێرت ماوە. ئەمڕۆ بەردەوام بیخوێنە!`,
         icon: '⏰',
         actionUrl: '/home',
         actionLabel: 'بەردەوام بە',
@@ -139,7 +163,7 @@ export class NotificationEngine {
     }
 
     // Show "last 2 hours" reminder
-    if (trial.daysRemaining === 0 && trial.hoursRemaining <= 2 && trial.hoursRemaining > 0) {
+    if (timeRemainingMs > 0 && timeRemainingMs < 2 * 60 * 60 * 1000) {
       await this.addNotification(userId, {
         type: 'study_reminder',
         title: '🔔 کەمتر لە ٢ کاتژمێر ماوە!',
