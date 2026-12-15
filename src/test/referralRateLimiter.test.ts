@@ -7,6 +7,7 @@ process.env.ALLOW_TEST_AUTH_MOCK = "true";
 import worker from "../worker/index.ts";
 import {
   enforceReferralValidateRateLimit,
+  enforceAuthenticatedWriteRateLimit,
   normalizeRateLimitIp,
   type RateLimitKVStore,
 } from "../server/middleware/rateLimiter.ts";
@@ -85,7 +86,19 @@ describe("PATCH 005 — Shared KV Referral Rate Limiting", () => {
     );
   });
 
-  test("4. Worker GET /api/referrals/validate preserves CORS headers on 429 and 503", async () => {
+  test("4. Authenticated write limits use shared KV and fail closed in production", async () => {
+    const kv = createMockKv();
+    const env = { RATE_LIMIT_KV: kv, ZANA_ENV: "production" };
+    const t0 = 1_700_000_000_000;
+    await enforceAuthenticatedWriteRateLimit(env, "partner_register", "teacher-1", "203.0.113.5", { maxRequests: 2, windowSeconds: 60, now: t0 });
+    await enforceAuthenticatedWriteRateLimit(env, "partner_register", "teacher-1", "203.0.113.5", { maxRequests: 2, windowSeconds: 60, now: t0 });
+    await assert.rejects(() => enforceAuthenticatedWriteRateLimit(env, "partner_register", "teacher-1", "203.0.113.5", { maxRequests: 2, windowSeconds: 60, now: t0 }), /RATE_LIMIT_EXCEEDED/);
+    await assert.rejects(() => enforceAuthenticatedWriteRateLimit({ ZANA_ENV: "production" }, "partner_register", "teacher-1", "203.0.113.5", { now: t0 }), /RATE_LIMIT_BACKEND_ERROR/);
+    const local = await enforceAuthenticatedWriteRateLimit({}, "partner_register", "teacher-2", "203.0.113.5", { now: t0 });
+    assert.equal(local.mode, "local-fallback");
+  });
+
+  test("5. Worker GET /api/referrals/validate preserves CORS headers on 429 and 503", async () => {
     const dbMock = {
       prepare() {
         return {
