@@ -57,7 +57,7 @@ import {
   type DurableObjectNamespaceLike,
 } from "../core/brain/durable/AdminCommandCoordinator.ts";
 import { AdminD1Repository, type D1DatabaseLike } from "../core/brain/storage/AdminD1Repository.ts";
-import { enforceAiRateLimit, enforceReferralValidateRateLimit } from "../server/middleware/rateLimiter.ts";
+import { enforceAiRateLimit, enforceReferralValidateRateLimit, enforceAuthenticatedWriteRateLimit } from "../server/middleware/rateLimiter.ts";
 import { verifyAuthWorker, type AuthenticatedUser } from "../server/middleware/authMiddleware.ts";
 import { isSyntheticPlaceholderEmail, resolveVerifiedSubscriptionEmail, sanitizeVerifiedSubscriptionEmail } from "../server/auth/verifiedEmail.ts";
 import { applySecurityHeaders } from "../server/middleware/security.ts";
@@ -732,6 +732,40 @@ function withRateLimitHeaders(responseHeaders: Headers, retryAfterSeconds = "360
   const headers = new Headers(responseHeaders);
   headers.set("Retry-After", retryAfterSeconds);
   return headers;
+}
+
+async function enforceWorkerWriteRateLimit(
+  env: Env, request: Request, scope: string, userId: string, responseHeaders: Headers,
+  maxRequests: number, windowSeconds: number,
+): Promise<Response | null> {
+  try {
+    const runtimeEnv = typeof process !== "undefined" ? (process.env?.ZANA_ENV || process.env?.NODE_ENV) : undefined;
+    const configuredEnv = (env as unknown as { ZANA_ENV?: string }).ZANA_ENV;
+    const hostname = new URL(request.url).hostname.toLowerCase();
+    const isProductionHost = hostname === "zana-ai.tech" || hostname.endsWith(".zana-ai.tech") || hostname === "zana.idggov.tech";
+    const isStagingHost = hostname === "new-vs-zana.zana-platform.workers.dev" || hostname.includes("staging");
+    const effectiveEnv = runtimeEnv === "test"
+      ? "test"
+      : isProductionHost
+        ? "production"
+        : isStagingHost
+          ? "staging"
+          : configuredEnv || runtimeEnv || "development";
+    const rateLimitEnv = Object.create(env) as Record<string, unknown>;
+    rateLimitEnv.ZANA_ENV = effectiveEnv;
+    await enforceAuthenticatedWriteRateLimit(rateLimitEnv, scope, userId,
+      request.headers.get("CF-Connecting-IP") || request.headers.get("x-forwarded-for"),
+      { maxRequests, windowSeconds });
+    return null;
+  } catch (error: unknown) {
+    const limited = (error as Error)?.message === "RATE_LIMIT_EXCEEDED";
+    const headers = limited ? withRateLimitHeaders(responseHeaders, String(windowSeconds)) : new Headers(responseHeaders);
+    return new Response(JSON.stringify({
+      ok: false,
+      error: limited ? "RATE_LIMIT_EXCEEDED" : "RATE_LIMIT_BACKEND_ERROR",
+      detail: limited ? "داواکارییەکانت زۆر بوون. تکایە کەمێک چاوەڕێ بکە و دووبارە هەوڵ بدەرەوە." : "خزمەتگوزاری سنووردانانی داواکاری لەم کاتەدا بەردەست نییە. تکایە دواتر هەوڵ بدەرەوە.",
+    }), { status: limited ? 429 : 503, headers });
+  }
 }
 
 async function getWorkerAuthenticatedStudent(req: Request, env: Env): Promise<AuthenticatedUser> {
@@ -3585,6 +3619,7 @@ export default {
             let commissionResult: { created: boolean; reason?: string; ledgerEntry?: unknown } = {
               created: false,
             };
+            let commissionProcessingFailed = false;
             try {
               commissionResult = await processVerifiedPaymentCommission(env.DB, {
                 paymentId: receiptId,
@@ -3594,7 +3629,14 @@ export default {
                 verifiedAt: now,
               });
             } catch (commErr) {
-              console.warn("[Worker] Commission processing notice:", commErr);
+              commissionProcessingFailed = true;
+              commissionResult = { created: false, reason: "processing_failed" };
+              console.warn("[COMMISSION_PROCESSING_FAILED]", JSON.stringify({
+                event: "commission_processing_failed",
+                paymentId: receiptId,
+                studentId: receipt.user_id,
+                errorName: commErr instanceof Error ? commErr.name : "UnknownError",
+              }));
             }
 
             // In-app student notification (schema-compliant, non-blocking for approval)
@@ -3622,6 +3664,8 @@ export default {
                 ok: true,
                 message: `پسوولەی (${receiptId}) پەسەندکرا و هەژماری (${receipt.user_id}) بۆ ماوەی (${planId === "yearly" ? "ساڵانە" : "مانگانە"}) تا ${new Date(endsAt).toLocaleDateString("en-GB")} کرا بە Active.`,
                 commissionCreated: commissionResult.created,
+                commissionReason: commissionResult.reason || null,
+                commissionRetryable: commissionProcessingFailed,
               }),
               { status: 200, headers: responseHeaders }
             );
@@ -3659,6 +3703,48 @@ export default {
         }
       }
 
+
+      // POST /api/admin/commissions/replay — safely retry commission processing for an approved receipt.
+      if (pathname === "/api/admin/commissions/replay" && request.method === "POST") {
+        if (!env.DB) {
+          return new Response(JSON.stringify({ ok: false, error: "DATABASE_UNAVAILABLE" }), { status: 503, headers: responseHeaders });
+        }
+        try {
+          const body = (await request.json().catch(() => ({}))) as { receiptId?: string };
+          const receiptId = body.receiptId?.trim();
+          if (!receiptId || receiptId.length > 128) {
+            return new Response(JSON.stringify({ ok: false, error: "INVALID_RECEIPT_ID" }), { status: 400, headers: responseHeaders });
+          }
+          const receipt = await env.DB.prepare(
+            "SELECT id, user_id, plan_id, status, reviewed_at FROM payment_receipts WHERE id = ?"
+          ).bind(receiptId).first<{ id: string; user_id: string; plan_id: string; status: string; reviewed_at?: number | null }>();
+          if (!receipt) return new Response(JSON.stringify({ ok: false, error: "RECEIPT_NOT_FOUND" }), { status: 404, headers: responseHeaders });
+          if (receipt.status !== "approved") {
+            return new Response(JSON.stringify({ ok: false, error: "RECEIPT_NOT_APPROVED" }), { status: 409, headers: responseHeaders });
+          }
+          try {
+            const result = await processVerifiedPaymentCommission(env.DB, {
+              paymentId: receipt.id,
+              studentId: receipt.user_id,
+              subscriptionId: receipt.user_id,
+              planId: receipt.plan_id === "yearly" ? "yearly" : "monthly",
+              verifiedAt: receipt.reviewed_at || Date.now(),
+            });
+            return new Response(JSON.stringify({
+              ok: true, paymentId: receipt.id, created: result.created, reason: result.reason || null,
+            }), { status: 200, headers: responseHeaders });
+          } catch (commissionError) {
+            console.warn("[COMMISSION_REPLAY_FAILED]", JSON.stringify({
+              event: "commission_replay_failed", paymentId: receipt.id, studentId: receipt.user_id,
+              errorName: commissionError instanceof Error ? commissionError.name : "UnknownError",
+            }));
+            return new Response(JSON.stringify({ ok: false, error: "COMMISSION_REPLAY_FAILED", retryable: true }), { status: 503, headers: responseHeaders });
+          }
+        } catch (dbError) {
+          console.error("[COMMISSION_REPLAY_DATABASE_ERROR]", dbError instanceof Error ? dbError.name : "UnknownError");
+          return new Response(JSON.stringify({ ok: false, error: "DATABASE_ERROR" }), { status: 500, headers: responseHeaders });
+        }
+      }
       // ==========================================
       // ADMIN TEACHER PARTNERSHIP & PAYOUT ROUTES
       // ==========================================
@@ -5002,6 +5088,8 @@ export default {
         }
         const authResult = await verifyAuthWorker(request, env, responseHeaders);
         if (authResult instanceof Response) return authResult;
+        const rateLimitResponse = await enforceWorkerWriteRateLimit(env, request, "referral_attribute", authResult.user.uid, responseHeaders, 10, 3600);
+        if (rateLimitResponse) return rateLimitResponse;
         try {
           const body = (await request.json().catch(() => ({}))) as {
             referralCode?: string;
@@ -5071,6 +5159,8 @@ export default {
         }
         const authResult = await verifyAuthWorker(request, env, responseHeaders);
         if (authResult instanceof Response) return authResult;
+        const rateLimitResponse = await enforceWorkerWriteRateLimit(env, request, "partner_register", authResult.user.uid, responseHeaders, 3, 86400);
+        if (rateLimitResponse) return rateLimitResponse;
         try {
           const body = (await request.json().catch(() => ({}))) as {
             displayName?: string;
@@ -5140,6 +5230,8 @@ export default {
         }
         const authResult = await verifyAuthWorker(request, env, responseHeaders);
         if (authResult instanceof Response) return authResult;
+        const rateLimitResponse = await enforceWorkerWriteRateLimit(env, request, "partner_payout_request", authResult.user.uid, responseHeaders, 5, 3600);
+        if (rateLimitResponse) return rateLimitResponse;
         try {
           const body = (await request.json().catch(() => ({}))) as {
             amount?: number;

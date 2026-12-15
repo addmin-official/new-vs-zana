@@ -894,6 +894,9 @@ export async function processVerifiedPaymentCommission(
     .first<CommissionLedgerRecord>();
 
   if (existingLedger) {
+    // Reconcile denormalized balances on retry in case the prior insert succeeded
+    // but the subsequent balance synchronization failed.
+    await syncTeacherBalances(db, existingLedger.teacher_id, verifiedAt);
     return { created: false, reason: "duplicate_payment_id", ledgerEntry: existingLedger };
   }
 
@@ -949,6 +952,7 @@ export async function processVerifiedPaymentCommission(
         .prepare("SELECT * FROM commission_ledger WHERE payment_id = ? LIMIT 1")
         .bind(paymentId)
         .first<CommissionLedgerRecord>();
+      if (raceExisting) await syncTeacherBalances(db, raceExisting.teacher_id, verifiedAt);
       return { created: false, reason: "duplicate_payment_id", ledgerEntry: raceExisting ?? undefined };
     }
     throw err;

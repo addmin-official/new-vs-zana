@@ -75,6 +75,46 @@ export function normalizeRateLimitIp(rawIp: string | null | undefined): string {
 }
 
 /**
+ * Shared KV-backed limiter for authenticated mutation endpoints.
+ * Production/staging fail closed when RATE_LIMIT_KV is unavailable; local/test keeps
+ * the existing isolate-local global limiter as its fallback.
+ */
+export async function enforceAuthenticatedWriteRateLimit(
+  env: RateLimitEnvLike | Record<string, unknown> | undefined,
+  scope: string,
+  userId: string,
+  rawIp: string | null | undefined,
+  options: { maxRequests?: number; windowSeconds?: number; now?: number } = {}
+): Promise<{ mode: "kv" | "local-fallback"; count?: number }> {
+  const safeScope = /^[a-z0-9_-]{1,40}$/i.test(scope) ? scope : "invalid_scope";
+  const safeUserId = typeof userId === "string" ? userId.trim().slice(0, 128) : "";
+  if (!safeUserId) throw new Error("RATE_LIMIT_ID_REQUIRED");
+  const maxRequests = options.maxRequests ?? 10;
+  const windowSeconds = options.windowSeconds ?? 3600;
+  const now = options.now ?? Date.now();
+  const clientIp = normalizeRateLimitIp(rawIp);
+  const envLike = env as (RateLimitEnvLike & { ZANA_ENV?: string }) | undefined;
+  const kv = envLike?.RATE_LIMIT_KV;
+  const requiresSharedKv = envLike?.ZANA_ENV === "production" || envLike?.ZANA_ENV === "staging" ||
+    (typeof process !== "undefined" && (process.env?.NODE_ENV === "production" || process.env?.ZANA_ENV === "production" || process.env?.ZANA_ENV === "staging"));
+  if (!kv) {
+    if (requiresSharedKv) throw new Error("RATE_LIMIT_BACKEND_ERROR");
+    return { mode: "local-fallback" };
+  }
+  const windowBucket = Math.floor(now / (windowSeconds * 1000));
+  const key = "ratelimit:write:" + safeScope + ":" + safeUserId + ":" + clientIp + ":" + windowBucket;
+  return withAtomicKeyLock(key, async () => {
+    let rawCount: string | Record<string, unknown> | null;
+    try { rawCount = await kv.get(key); } catch { throw new Error("RATE_LIMIT_BACKEND_ERROR"); }
+    const count = typeof rawCount === "string" ? parseInt(rawCount, 10) || 0 : 0;
+    if (count >= maxRequests) throw new Error("RATE_LIMIT_EXCEEDED");
+    const nextCount = count + 1;
+    try { await kv.put(key, String(nextCount), { expirationTtl: windowSeconds }); } catch { throw new Error("RATE_LIMIT_BACKEND_ERROR"); }
+    return { mode: "kv", count: nextCount };
+  });
+}
+
+/**
  * Shared KV-backed rate limiter for public referral validation (`GET /api/referrals/validate`).
  * - Uses RATE_LIMIT_KV when bound with bounded 60s TTL.
  * - Note on distributed semantics: `withAtomicKeyLock` serializes concurrent requests within
