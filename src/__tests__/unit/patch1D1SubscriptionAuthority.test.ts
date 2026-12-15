@@ -2,7 +2,16 @@
  * Patch 1 — D1 Subscription Authority regression tests
  */
 
-import { describe, it, expect } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("../../services/subscriptionService.ts", () => ({
+  getSubscriptionStatus: vi.fn(),
+}));
+
+import { notificationEngine } from "../../notifications/notificationEngine.ts";
+import { getSubscriptionStatus } from "../../services/subscriptionService.ts";
+
+const getStatus = vi.mocked(getSubscriptionStatus);
 
 function hasActiveSubscriptionEntitlement(status: {
   ok?: boolean;
@@ -17,7 +26,45 @@ function hasActiveSubscriptionEntitlement(status: {
   return false;
 }
 
+type ReminderCall = {
+  type?: string;
+  title?: string;
+  actionUrl?: string;
+  force?: boolean;
+};
+
+async function runRealTrialReminders(userId: string): Promise<ReminderCall[]> {
+  const spy = vi.spyOn(notificationEngine, "addNotification");
+  await (
+    notificationEngine as unknown as {
+      scheduleTrialReminders: (id: string) => Promise<void>;
+    }
+  ).scheduleTrialReminders(userId);
+  const calls = spy.mock.calls.map((call) => call[1] as ReminderCall);
+  spy.mockRestore();
+  return calls;
+}
+
+function baseStatus(overrides: Record<string, unknown> = {}) {
+  return {
+    ok: true,
+    status: "trial",
+    trial_started_at: 0,
+    trial_ends_at: 0,
+    plan_id: null,
+    days_remaining: 0,
+    trial_active: true,
+    subscription_active: false,
+    is_expired: false,
+    ...overrides,
+  } as Awaited<ReturnType<typeof getSubscriptionStatus>>;
+}
+
 describe("Patch 1: D1 subscription authority", () => {
+  beforeEach(() => {
+    getStatus.mockReset();
+  });
+
   describe("hasActiveSubscriptionEntitlement (AppShell / D1 status)", () => {
     it("unlocks when D1 reports active paid subscription", () => {
       expect(
@@ -93,118 +140,108 @@ describe("Patch 1: D1 subscription authority", () => {
     });
   });
 
-  describe("scheduleTrialReminders uses D1 status semantics", () => {
-    type Status = {
-      ok: boolean;
-      status: string;
-      trial_started_at: number;
-      trial_ends_at: number;
-      plan_id: string | null;
-      days_remaining: number;
-      time_remaining_ms?: number;
-      server_time?: number;
-      trial_active?: boolean;
-      subscription_active?: boolean;
-      is_expired?: boolean;
-    };
+  describe("NotificationEngine.scheduleTrialReminders", () => {
+    it("does not schedule trial reminders for active paid subscribers", async () => {
+      getStatus.mockResolvedValue(
+        baseStatus({
+          status: "active",
+          plan_id: "monthly",
+          subscription_active: true,
+          trial_active: false,
+          days_remaining: 0,
+        })
+      );
 
-    function shouldScheduleTrialReminders(status: Status | null): {
-      schedule: boolean;
-      oneDay: boolean;
-      twoHours: boolean;
-    } {
-      if (!status?.ok) return { schedule: false, oneDay: false, twoHours: false };
-
-      if (
-        status.subscription_active === true ||
-        status.status === "active" ||
-        status.status === "subscription_active"
-      ) {
-        return { schedule: false, oneDay: false, twoHours: false };
-      }
-
-      const onTrial =
-        status.trial_active === true ||
-        status.status === "trial" ||
-        status.status === "trial_active";
-      if (!onTrial || status.is_expired === true) {
-        return { schedule: false, oneDay: false, twoHours: false };
-      }
-
-      const daysRemaining = status.days_remaining;
-      const timeRemainingMs =
-        typeof status.time_remaining_ms === "number"
-          ? status.time_remaining_ms
-          : typeof status.trial_ends_at === "number" && status.trial_ends_at > 0
-            ? Math.max(0, status.trial_ends_at - (status.server_time || Date.now()))
-            : -1;
-      const hoursRemaining =
-        timeRemainingMs >= 0 ? Math.floor(timeRemainingMs / (1000 * 60 * 60)) : -1;
-
-      const oneDay = daysRemaining === 1 && hoursRemaining > 0;
-      const twoHours = daysRemaining === 0 && hoursRemaining <= 2 && hoursRemaining > 0;
-      return { schedule: oneDay || twoHours, oneDay, twoHours };
-    }
-
-    it("does not schedule trial reminders for active paid subscribers", () => {
-      const result = shouldScheduleTrialReminders({
-        ok: true,
-        status: "active",
-        trial_started_at: 0,
-        trial_ends_at: Date.now() + 86400000,
-        plan_id: "monthly",
-        days_remaining: 0,
-        subscription_active: true,
-        trial_active: false,
-        is_expired: false,
-      });
-      expect(result.schedule).toBe(false);
+      const calls = await runRealTrialReminders("paid-subscriber");
+      expect(calls).toEqual([]);
     });
 
-    it("does not schedule when D1 status is unavailable", () => {
-      expect(
-        shouldScheduleTrialReminders({
+    it("does not schedule when D1 status is unavailable", async () => {
+      getStatus.mockResolvedValue(
+        baseStatus({
           ok: false,
           status: "unavailable",
-          trial_started_at: 0,
-          trial_ends_at: 0,
-          plan_id: null,
+          trial_active: false,
           days_remaining: 0,
-        }).schedule
-      ).toBe(false);
+        })
+      );
+
+      const calls = await runRealTrialReminders("unavailable-status");
+      expect(calls).toEqual([]);
     });
 
-    it("schedules one-day reminder for D1 active trial with 1 day left", () => {
-      const now = Date.now();
-      const result = shouldScheduleTrialReminders({
-        ok: true,
-        status: "trial",
-        trial_started_at: now - 2 * 86400000,
-        trial_ends_at: now + 20 * 3600000,
-        plan_id: null,
-        days_remaining: 1,
-        time_remaining_ms: 20 * 3600000,
-        server_time: now,
-        trial_active: true,
-        subscription_active: false,
-        is_expired: false,
+    it("does not schedule when the status request throws, and unrelated notifications still work", async () => {
+      getStatus.mockRejectedValue(new Error("network"));
+
+      const calls = await runRealTrialReminders("status-threw");
+      expect(calls).toEqual([]);
+
+      const created = await notificationEngine.addNotification("status-threw", {
+        type: "achievement_unlocked",
+        title: "unrelated-still-works",
+        message: "other notifications are not disabled",
+        force: true,
       });
-      expect(result.oneDay).toBe(true);
-      expect(result.twoHours).toBe(false);
+      expect(created?.type).toBe("achievement_unlocked");
+      expect(created?.title).toBe("unrelated-still-works");
     });
 
-    it("does not schedule for expired D1 trial", () => {
-      const result = shouldScheduleTrialReminders({
-        ok: true,
-        status: "expired",
-        trial_started_at: 0,
-        trial_ends_at: Date.now() - 1000,
-        plan_id: null,
-        days_remaining: 0,
-        trial_active: false,
-        is_expired: true,
-      });
-      expect(result.schedule).toBe(false);
+    it("schedules the one-day reminder for a D1 active trial with 1 day left", async () => {
+      getStatus.mockResolvedValue(
+        baseStatus({
+          days_remaining: 1,
+          time_remaining_ms: 20 * 60 * 60 * 1000,
+        })
+      );
+
+      const calls = await runRealTrialReminders("trial-one-day");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.type).toBe("study_reminder");
+      expect(calls[0]?.title).toContain("کۆتا ڕۆژ");
+      expect(calls[0]?.actionUrl).toBe("/home");
+      expect(calls[0]?.force).toBe(true);
+    });
+
+    it("schedules the two-hour reminder only when fewer than two hours remain", async () => {
+      getStatus.mockResolvedValue(
+        baseStatus({
+          days_remaining: 0,
+          time_remaining_ms: 90 * 60 * 1000,
+        })
+      );
+
+      const calls = await runRealTrialReminders("trial-two-hours");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.title).toContain("کەمتر");
+      expect(calls[0]?.actionUrl).toBe("/subscription");
+    });
+
+    it("does not schedule for an expired D1 trial", async () => {
+      getStatus.mockResolvedValue(
+        baseStatus({
+          status: "expired",
+          trial_active: false,
+          is_expired: true,
+          days_remaining: 0,
+        })
+      );
+
+      const calls = await runRealTrialReminders("expired-trial");
+      expect(calls).toEqual([]);
+    });
+
+    it("does not treat a Firestore trial_active status string as a D1 trial", async () => {
+      getStatus.mockResolvedValue(
+        baseStatus({
+          status: "trial_active",
+          trial_active: false,
+          days_remaining: 1,
+          time_remaining_ms: 20 * 60 * 60 * 1000,
+        })
+      );
+
+      const calls = await runRealTrialReminders("firestore-shaped-status");
+      expect(calls).toEqual([]);
     });
   });
 
