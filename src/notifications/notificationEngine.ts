@@ -149,7 +149,7 @@ export class NotificationEngine {
       timeRemainingMs >= 0 ? Math.floor(timeRemainingMs / (1000 * 60 * 60)) : -1;
 
     // Show "1 day remaining" reminder
-    if (daysRemaining === 1 && hoursRemaining > 0) {
+    if (daysRemaining === 1 && timeRemainingMs > 2 * 60 * 60 * 1000) {
       await this.addNotification(userId, {
         type: 'study_reminder',
         title: '⏰ ئەمڕۆ کۆتا ڕۆژی تاقیکردنەوەیە!',
