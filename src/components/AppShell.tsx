@@ -30,6 +30,10 @@ const SUBSCRIPTION_PROTECTED_TABS = new Set<NavItemKey>([
   "labs",
 ]);
 
+/**
+ * Entitlement for protected tabs — D1 only via getSubscriptionStatus.
+ * Firestore trial fields must never influence this decision.
+ */
 function hasActiveSubscriptionEntitlement(status: SubscriptionStatusResponse | null): boolean {
   if (!status?.ok || status.is_expired !== false) return false;
   if (status.status === "active") return status.subscription_active === true;
