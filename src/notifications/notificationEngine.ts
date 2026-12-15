@@ -137,11 +137,13 @@ export class NotificationEngine {
     if (status.subscription_active === true) return;
 
     const daysRemaining = typeof status.days_remaining === 'number' ? status.days_remaining : -1;
+    // Prefer the exact D1 remainder. The rounded-up days_remaining value can
+    // still be 1 during the final two hours of an active trial.
     const timeRemainingMs =
       typeof status.time_remaining_ms === 'number'
         ? status.time_remaining_ms
-        : daysRemaining >= 0
-          ? daysRemaining * 24 * 60 * 60 * 1000
+        : typeof status.trial_ends_at === 'number' && typeof status.server_time === 'number'
+          ? Math.max(0, status.trial_ends_at - status.server_time)
           : -1;
     const hoursRemaining =
       timeRemainingMs >= 0 ? Math.floor(timeRemainingMs / (1000 * 60 * 60)) : -1;
@@ -161,7 +163,7 @@ export class NotificationEngine {
     }
 
     // Show "last 2 hours" reminder
-    if (daysRemaining === 0 && hoursRemaining <= 2 && hoursRemaining > 0) {
+    if (timeRemainingMs > 0 && timeRemainingMs < 2 * 60 * 60 * 1000) {
       await this.addNotification(userId, {
         type: 'study_reminder',
         title: '🔔 کەمتر لە ٢ کاتژمێر ماوە!',
