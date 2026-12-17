@@ -82,6 +82,7 @@ import {
   getPayoutCommissions,
   runScheduledCommissionRelease,
 } from "../server/partnership/partnershipService.ts";
+import { sendFcmWebPush } from "../server/notifications/fcmSender.ts";
 
 export { AdminCommandDO };
 
@@ -5169,6 +5170,145 @@ export default {
         }
       }
 
+      // Administrator-only push campaign endpoint. No client-provided student IDs are accepted.
+      if (pathname === "/api/admin/notifications/campaign" && request.method === "POST") {
+        const admin = await verifyAdmin(request, env);
+        if (!admin.ok || !admin.uid) {
+          return new Response(JSON.stringify({ error: "UNAUTHORIZED" }), { status: 401, headers: responseHeaders });
+        }
+        if (!env.DB) {
+          return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), { status: 503, headers: responseHeaders });
+        }
+        if (!env.FIREBASE_SERVICE_ACCOUNT_KEY && !env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+          return new Response(JSON.stringify({ error: "FCM_SERVICE_ACCOUNT_NOT_CONFIGURED" }), { status: 503, headers: responseHeaders });
+        }
+
+        const body = await request.json().catch(() => ({})) as {
+          title?: string; message?: string; audience?: string; actionUrl?: string;
+        };
+        const title = typeof body.title === "string" ? body.title.trim() : "";
+        const message = typeof body.message === "string" ? body.message.trim() : "";
+        const audience = body.audience || "all_opted_in";
+        const actionUrl = typeof body.actionUrl === "string" ? body.actionUrl.trim() : "/";
+        if (!title || title.length > 100 || !message || message.length > 1000) {
+          return new Response(JSON.stringify({ error: "INVALID_CAMPAIGN_CONTENT" }), { status: 400, headers: responseHeaders });
+        }
+        if (!["all_opted_in", "trial_or_expired", "active_subscribers"].includes(audience)) {
+          return new Response(JSON.stringify({ error: "INVALID_CAMPAIGN_AUDIENCE" }), { status: 400, headers: responseHeaders });
+        }
+        if (!actionUrl.startsWith("/") || actionUrl.startsWith("//") || actionUrl.length > 300) {
+          return new Response(JSON.stringify({ error: "INVALID_ACTION_URL" }), { status: 400, headers: responseHeaders });
+        }
+
+        const campaignId = `campaign_${crypto.randomUUID()}`;
+        const createdAt = Date.now();
+        await env.DB.prepare(
+          `INSERT INTO notification_campaigns
+           (id, created_by, audience, title, message, action_url, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        ).bind(campaignId, admin.uid, audience, title, message, actionUrl, createdAt).run();
+
+        const audienceClause = audience === "trial_or_expired"
+          ? "AND (s.status IS NULL OR s.status IN ('trial', 'expired'))"
+          : audience === "active_subscribers"
+            ? "AND s.status = 'active'"
+            : "";
+        const consentClause = audience === "all_opted_in"
+          ? "AND COALESCE(np.system_enabled, 1) = 1"
+          : "AND COALESCE(np.marketing_enabled, 0) = 1";
+        const recipients = await env.DB.prepare(
+          `SELECT ps.id, ps.student_id AS studentId, ps.token,
+                  COALESCE(np.quiet_hours_start, '22:00') AS quietStart,
+                  COALESCE(np.quiet_hours_end, '07:00') AS quietEnd
+           FROM push_subscriptions ps
+           LEFT JOIN subscriptions s ON s.user_id = ps.student_id
+           LEFT JOIN notification_preferences np ON np.student_id = ps.student_id
+           WHERE ps.enabled = 1 ${audienceClause} ${consentClause}
+           ORDER BY ps.updated_at DESC
+           LIMIT 500`
+        ).all<{ id: string; studentId: string; token: string; quietStart: string; quietEnd: string }>();
+
+        const campaignNow = new Date();
+        const campaignParts = new Intl.DateTimeFormat("en-GB", {
+          timeZone: "Asia/Baghdad", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+        }).formatToParts(campaignNow);
+        const part = (type: string) => campaignParts.find((item) => item.type === type)?.value || "0";
+        const campaignMinute = Number(part("hour")) * 60 + Number(part("minute"));
+        let deliveredCount = 0;
+        let failedCount = 0;
+        let suppressedCount = 0;
+        const deliveredStudents = new Set<string>();
+        const rows = recipients.results || [];
+        for (let i = 0; i < rows.length; i += 10) {
+          const batch = rows.slice(i, i + 10);
+          const eligible = batch.filter((recipient) => {
+            const start = String(recipient.quietStart || "22:00").split(":").map(Number);
+            const end = String(recipient.quietEnd || "07:00").split(":").map(Number);
+            const startMinute = start[0] * 60 + start[1];
+            const endMinute = end[0] * 60 + end[1];
+            const quiet = startMinute === endMinute ? false : startMinute < endMinute
+              ? campaignMinute >= startMinute && campaignMinute < endMinute
+              : campaignMinute >= startMinute || campaignMinute < endMinute;
+            if (quiet) suppressedCount++;
+            return !quiet;
+          });
+          const results = await Promise.all(eligible.map(async (recipient) => ({
+            recipient,
+            result: await sendFcmWebPush(env, {
+              token: recipient.token,
+              title,
+              body: message,
+              link: actionUrl,
+              tag: campaignId,
+            }),
+          })));
+          for (const { recipient, result } of results) {
+            if (result.ok) {
+              deliveredCount++;
+              deliveredStudents.add(recipient.studentId);
+            } else {
+              failedCount++;
+              if (result.permanentFailure) {
+                await env.DB.prepare(
+                  "UPDATE push_subscriptions SET enabled = 0, updated_at = ? WHERE id = ?"
+                ).bind(Date.now(), recipient.id).run();
+              }
+            }
+          }
+        }
+
+        for (const studentId of deliveredStudents) {
+          await env.DB.prepare(
+            `INSERT OR IGNORE INTO notifications
+             (id, student_id, type, title, message, action_label, action_url, created_at, read_at, priority, deduplication_key, expires_at)
+             VALUES (?, ?, 'system_action_required', ?, ?, 'بینین', ?, ?, NULL, 'normal', ?, NULL)`
+          ).bind(
+            `${campaignId}_${studentId.slice(0, 12)}`,
+            studentId,
+            title,
+            message,
+            actionUrl,
+            createdAt,
+            `uid:${studentId}:${campaignId}`
+          ).run();
+        }
+
+        await env.DB.prepare(
+          "UPDATE notification_campaigns SET device_count = ?, delivered_count = ?, failed_count = ? WHERE id = ?"
+        ).bind(rows.length, deliveredCount, failedCount, campaignId).run();
+
+        return new Response(JSON.stringify({
+          ok: true,
+          campaignId,
+          audience,
+          deviceCount: rows.length,
+          deliveredCount,
+          failedCount,
+          suppressedCount,
+          studentCount: deliveredStudents.size,
+        }), { status: 200, headers: responseHeaders });
+      }
+
       // ==========================================
       // NOTIFICATION SYSTEM ROUTES
       // ==========================================
@@ -5176,6 +5316,50 @@ export default {
         const authResult = await verifyAuthWorker(request, env, responseHeaders);
         if (authResult instanceof Response) return authResult;
         const studentId = authResult.user.uid;
+
+        // POST /api/notifications/push/register — persist a token only after authenticated opt-in.
+        if (pathname === "/api/notifications/push/register" && request.method === "POST") {
+          if (!env.DB) {
+            return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), { status: 503, headers: responseHeaders });
+          }
+          const body = await request.json().catch(() => ({})) as { token?: string; userAgent?: string };
+          const token = typeof body.token === "string" ? body.token.trim() : "";
+          if (token.length < 100 || token.length > 4096) {
+            return new Response(JSON.stringify({ error: "INVALID_FCM_TOKEN" }), { status: 400, headers: responseHeaders });
+          }
+          const now = Date.now();
+          try {
+            await env.DB.prepare(
+              `INSERT INTO push_subscriptions
+               (id, student_id, token, user_agent, enabled, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 1, ?, ?)
+               ON CONFLICT(token) DO UPDATE SET
+                 student_id = excluded.student_id,
+                 user_agent = excluded.user_agent,
+                 enabled = 1,
+                 updated_at = excluded.updated_at`
+            ).bind(crypto.randomUUID(), studentId, token, (body.userAgent || "").slice(0, 300), now, now).run();
+            return new Response(JSON.stringify({ ok: true }), { status: 200, headers: responseHeaders });
+          } catch {
+            return new Response(JSON.stringify({ error: "PUSH_REGISTRATION_FAILED" }), { status: 500, headers: responseHeaders });
+          }
+        }
+
+        // DELETE /api/notifications/push/register — revoke only this student's token.
+        if (pathname === "/api/notifications/push/register" && request.method === "DELETE") {
+          if (!env.DB) {
+            return new Response(JSON.stringify({ error: "DATABASE_UNAVAILABLE" }), { status: 503, headers: responseHeaders });
+          }
+          const body = await request.json().catch(() => ({})) as { token?: string };
+          const token = typeof body.token === "string" ? body.token.trim() : "";
+          if (!token) {
+            return new Response(JSON.stringify({ error: "INVALID_FCM_TOKEN" }), { status: 400, headers: responseHeaders });
+          }
+          await env.DB.prepare(
+            "DELETE FROM push_subscriptions WHERE student_id = ? AND token = ?"
+          ).bind(studentId, token).run();
+          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: responseHeaders });
+        }
 
         // GET /api/notifications
         if (pathname === "/api/notifications" && request.method === "GET") {
@@ -5495,7 +5679,7 @@ export default {
                       plan_reminders_enabled as planRemindersEnabled, next_best_action_enabled as nextBestActionEnabled,
                       deadlines_enabled as deadlinesEnabled, task_recovery_enabled as taskRecoveryEnabled,
                       achievements_enabled as achievementsEnabled, weak_concept_enabled as weakConceptEnabled,
-                      assessment_enabled as assessmentEnabled, system_enabled as systemEnabled, updated_at as updatedAt
+                      assessment_enabled as assessmentEnabled, system_enabled as systemEnabled, marketing_enabled as marketingEnabled, updated_at as updatedAt
                FROM notification_preferences WHERE student_id = ?`
             ).bind(studentId).first<{
               studentId: string;
@@ -5511,6 +5695,7 @@ export default {
               weakConceptEnabled: number;
               assessmentEnabled: number;
               systemEnabled: number;
+              marketingEnabled: number;
               updatedAt: number;
             }>();
 
@@ -5532,6 +5717,7 @@ export default {
                     weakConceptEnabled: Boolean(row.weakConceptEnabled),
                     assessmentEnabled: Boolean(row.assessmentEnabled),
                     systemEnabled: Boolean(row.systemEnabled),
+                    marketingEnabled: Boolean(row.marketingEnabled),
                     updatedAt: row.updatedAt,
                   },
                 }),
@@ -5556,6 +5742,7 @@ export default {
                   weakConceptEnabled: true,
                   assessmentEnabled: true,
                   systemEnabled: true,
+                  marketingEnabled: false,
                   updatedAt: Date.now(),
                 },
               }),
@@ -5593,13 +5780,14 @@ export default {
             const weakConceptEnabled = body.weakConceptEnabled !== false ? 1 : 0;
             const assessmentEnabled = body.assessmentEnabled !== false ? 1 : 0;
             const systemEnabled = body.systemEnabled !== false ? 1 : 0;
+            const marketingEnabled = body.marketingEnabled === true ? 1 : 0;
 
             await env.DB.prepare(
               `INSERT INTO notification_preferences
                (student_id, in_app_enabled, daily_reminder_time, quiet_hours_start, quiet_hours_end,
                 plan_reminders_enabled, next_best_action_enabled, deadlines_enabled, task_recovery_enabled,
-                achievements_enabled, weak_concept_enabled, assessment_enabled, system_enabled, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                achievements_enabled, weak_concept_enabled, assessment_enabled, system_enabled, marketing_enabled, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(student_id) DO UPDATE SET
                 in_app_enabled = excluded.in_app_enabled,
                 daily_reminder_time = excluded.daily_reminder_time,
@@ -5613,6 +5801,7 @@ export default {
                 weak_concept_enabled = excluded.weak_concept_enabled,
                 assessment_enabled = excluded.assessment_enabled,
                 system_enabled = excluded.system_enabled,
+                marketing_enabled = excluded.marketing_enabled,
                 updated_at = excluded.updated_at`
             ).bind(
               studentId,
@@ -5628,6 +5817,7 @@ export default {
               weakConceptEnabled,
               assessmentEnabled,
               systemEnabled,
+              marketingEnabled,
               now
             ).run();
 
@@ -5648,6 +5838,7 @@ export default {
                   weakConceptEnabled: Boolean(weakConceptEnabled),
                   assessmentEnabled: Boolean(assessmentEnabled),
                   systemEnabled: Boolean(systemEnabled),
+                  marketingEnabled: Boolean(marketingEnabled),
                   updatedAt: now,
                 },
               }),
@@ -5715,19 +5906,233 @@ export default {
     ctx?: { waitUntil(promise: Promise<unknown>): void }
   ) {
     if (!env.DB) {
-      console.warn("[Worker Cron] DB binding missing; skipping scheduled commission release.");
+      console.warn("[Worker Cron] DB binding missing; skipping scheduled jobs.");
       return;
     }
-    const task = runScheduledCommissionRelease(env.DB, {
-      now: event?.scheduledTime || Date.now(),
+
+    const now = new Date(event?.scheduledTime || Date.now());
+    const commissionTask = runScheduledCommissionRelease(env.DB, {
+      now: now.getTime(),
       batchSize: 100,
     }).then((result) => {
       console.log("[Worker Cron] commission_release completed:", result);
       return result;
     });
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(task);
-    }
+
+    const pushReminderTask = (async () => {
+      if (!env.FIREBASE_SERVICE_ACCOUNT_KEY && !env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+        console.warn("[Worker Cron] FCM service account is not configured; push reminders are disabled.");
+        return { sent: 0, failed: 0, skipped: "FCM_SERVICE_ACCOUNT_NOT_CONFIGURED" };
+      }
+      const localParts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Baghdad",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).formatToParts(now);
+      const part = (type: string) => localParts.find((item) => item.type === type)?.value || "";
+      const today = `${part("year")}-${part("month")}-${part("day")}`;
+      const currentMinute = Number(part("hour")) * 60 + Number(part("minute"));
+      const rows = await env.DB!.prepare(
+        `SELECT ps.id, ps.student_id AS studentId, ps.token,
+                ps.last_daily_reminder_date AS lastReminderDate,
+                np.daily_reminder_time AS reminderTime,
+                np.quiet_hours_start AS quietStart,
+                np.quiet_hours_end AS quietEnd,
+                np.plan_reminders_enabled AS planRemindersEnabled
+         FROM push_subscriptions ps
+         LEFT JOIN notification_preferences np ON np.student_id = ps.student_id
+         WHERE ps.enabled = 1 AND COALESCE(np.plan_reminders_enabled, 1) = 1`
+      ).all<{
+        id: string; studentId: string; token: string; lastReminderDate: string | null;
+        reminderTime: string; quietStart: string; quietEnd: string; planRemindersEnabled: number;
+      }>();
+
+      let sent = 0;
+      let failed = 0;
+      for (const row of rows.results || []) {
+        if (row.lastReminderDate === today) continue;
+        const [hour, minute] = String(row.reminderTime || "18:00").split(":").map(Number);
+        if (!Number.isFinite(hour) || !Number.isFinite(minute)) continue;
+        const targetMinute = hour * 60 + minute;
+        // Cron runs every 15 minutes; send once in the first slot after the student's chosen time.
+        if (currentMinute < targetMinute || currentMinute >= targetMinute + 15) continue;
+
+        const quietStart = String(row.quietStart || "22:00").split(":").map(Number);
+        const quietEnd = String(row.quietEnd || "07:00").split(":").map(Number);
+        const startMinute = quietStart[0] * 60 + quietStart[1];
+        const endMinute = quietEnd[0] * 60 + quietEnd[1];
+        const inQuietHours = startMinute === endMinute
+          ? false
+          : startMinute < endMinute
+            ? currentMinute >= startMinute && currentMinute < endMinute
+            : currentMinute >= startMinute || currentMinute < endMinute;
+        if (inQuietHours) continue;
+
+        const result = await sendFcmWebPush(env, {
+          token: row.token,
+          title: "کاتی فێربوونە 📚",
+          body: "پلانی خوێندنی ئەمڕۆت چاوەڕێتە. بە هەنگاوێکی بچووک دەست پێ بکە.",
+          link: "/plan",
+          tag: `zana-daily-study-${today}`,
+        });
+        if (result.ok) {
+          await env.DB!.prepare(
+            "UPDATE push_subscriptions SET last_daily_reminder_date = ?, updated_at = ? WHERE id = ?"
+          ).bind(today, now.getTime(), row.id).run();
+          const notificationId = `push_daily_${row.studentId.slice(0, 8)}_${today}`;
+          await env.DB!.prepare(
+            `INSERT OR IGNORE INTO notifications
+             (id, student_id, type, title, message, action_label, action_url, created_at, read_at, priority, deduplication_key, expires_at)
+             VALUES (?, ?, 'plan_reminder', ?, ?, ?, ?, ?, NULL, 'normal', ?, NULL)`
+          ).bind(
+            notificationId, row.studentId, "کاتی فێربوونە 📚",
+            "پلانی خوێندنی ئەمڕۆت چاوەڕێتە. بە هەنگاوێکی بچووک دەست پێ بکە.",
+            "پلانی ئەمڕۆ ببینە", "/plan", now.getTime(),
+            `uid:${row.studentId}:daily-push:${today}`
+          ).run();
+          sent++;
+        } else {
+          failed++;
+          if (result.permanentFailure) {
+            await env.DB!.prepare(
+              "UPDATE push_subscriptions SET enabled = 0, updated_at = ? WHERE id = ?"
+            ).bind(now.getTime(), row.id).run();
+          }
+          console.warn("[Worker Cron] FCM delivery failed:", result.error);
+        }
+      }
+      // Trial-expiry reminders are promotional lifecycle messages and require
+      // the student's separate marketing opt-in. They are deduplicated per trial stage.
+      const trialRows = await env.DB!.prepare(
+        `SELECT ps.id, ps.student_id AS studentId, ps.token,
+                s.trial_ends_at AS trialEndsAt,
+                COALESCE(np.quiet_hours_start, '22:00') AS quietStart,
+                COALESCE(np.quiet_hours_end, '07:00') AS quietEnd
+         FROM push_subscriptions ps
+         JOIN subscriptions s ON s.user_id = ps.student_id
+         LEFT JOIN notification_preferences np ON np.student_id = ps.student_id
+         WHERE ps.enabled = 1
+           AND s.status = 'trial'
+           AND COALESCE(np.marketing_enabled, 0) = 1
+         ORDER BY ps.updated_at DESC
+         LIMIT 500`
+      ).all<{
+        id: string; studentId: string; token: string; trialEndsAt: number;
+        quietStart: string; quietEnd: string;
+      }>();
+
+      const trialGroups = new Map<string, {
+        studentId: string; trialEndsAt: number; quietStart: string; quietEnd: string;
+        devices: Array<{ id: string; token: string }>; stage: "24h" | "2h";
+      }>();
+      for (const row of trialRows.results || []) {
+        const remainingMs = Number(row.trialEndsAt) - now.getTime();
+        const stage = remainingMs > 0 && remainingMs <= 24 * 60 * 60 * 1000 && remainingMs > 23.75 * 60 * 60 * 1000
+          ? "24h"
+          : remainingMs > 0 && remainingMs <= 2 * 60 * 60 * 1000 && remainingMs > 1.75 * 60 * 60 * 1000
+            ? "2h"
+            : null;
+        if (!stage) continue;
+        const key = `${row.studentId}:${row.trialEndsAt}:${stage}`;
+        const existing = trialGroups.get(key);
+        if (existing) {
+          existing.devices.push({ id: row.id, token: row.token });
+        } else {
+          trialGroups.set(key, {
+            studentId: row.studentId,
+            trialEndsAt: Number(row.trialEndsAt),
+            quietStart: row.quietStart || "22:00",
+            quietEnd: row.quietEnd || "07:00",
+            devices: [{ id: row.id, token: row.token }],
+            stage,
+          });
+        }
+      }
+
+      let trialDelivered = 0;
+      let trialFailed = 0;
+      for (const group of trialGroups.values()) {
+        const deduplicationKey = `uid:${group.studentId}:trial-expiry:${group.stage}:${group.trialEndsAt}`;
+        const alreadySent = await env.DB!.prepare(
+          "SELECT id FROM notifications WHERE deduplication_key = ?"
+        ).bind(deduplicationKey).first<{ id: string }>();
+        if (alreadySent) continue;
+
+        const start = group.quietStart.split(":").map(Number);
+        const end = group.quietEnd.split(":").map(Number);
+        const startMinute = start[0] * 60 + start[1];
+        const endMinute = end[0] * 60 + end[1];
+        const inQuietHours = startMinute === endMinute ? false : startMinute < endMinute
+          ? currentMinute >= startMinute && currentMinute < endMinute
+          : currentMinute >= startMinute || currentMinute < endMinute;
+        if (inQuietHours) continue;
+
+        const title = group.stage === "24h"
+          ? "ماوەی تاقیکردنەوەکەت سبەی کۆتایی دێت"
+          : "تەنها دوو کاتژمێر ماوە بۆ کۆتایی تاقیکردنەوە";
+        const body = group.stage === "24h"
+          ? "بۆ بەردەوامبوون لە وانەکان و دەستگەیشتن بە هەموو تواناکانی زانا، پلانی گونجاوت هەڵبژێرە."
+          : "ماوەی تاقیکردنەوەکەت نزیکی کۆتاییە. دەتوانیت ئێستا پلانی بەشداربوون هەڵبژێریت.";
+        let studentDelivered = 0;
+        for (let i = 0; i < group.devices.length; i += 10) {
+          const deviceBatch = group.devices.slice(i, i + 10);
+          const deliveryResults = await Promise.all(deviceBatch.map(async (device) => ({
+            device,
+            result: await sendFcmWebPush(env, {
+              token: device.token,
+              title,
+              body,
+              link: "/subscription",
+              tag: `zana-trial-expiry-${group.stage}-${group.trialEndsAt}`,
+            }),
+          })));
+          for (const delivery of deliveryResults) {
+            if (delivery.result.ok) {
+              studentDelivered++;
+              trialDelivered++;
+            } else {
+              trialFailed++;
+              if (delivery.result.permanentFailure) {
+                await env.DB!.prepare(
+                  "UPDATE push_subscriptions SET enabled = 0, updated_at = ? WHERE id = ?"
+                ).bind(now.getTime(), delivery.device.id).run();
+              }
+            }
+          }
+        }
+
+        if (studentDelivered > 0) {
+          await env.DB!.prepare(
+            `INSERT OR IGNORE INTO notifications
+             (id, student_id, type, title, message, action_label, action_url, created_at, read_at, priority, deduplication_key, expires_at)
+             VALUES (?, ?, 'subscription_reminder', ?, ?, 'بینینی پلانەکان', '/subscription', ?, NULL, 'high', ?, NULL)`
+          ).bind(
+            `trial_expiry_${group.studentId.slice(0, 8)}_${group.stage}_${group.trialEndsAt}`,
+            group.studentId,
+            title,
+            body,
+            now.getTime(),
+            deduplicationKey
+          ).run();
+        }
+      }
+
+      console.log("[Worker Cron] daily_push_reminders completed:", { sent, failed });
+      console.log("[Worker Cron] trial_expiry_push_reminders completed:", {
+        delivered: trialDelivered, failed: trialFailed, candidates: trialGroups.size,
+      });
+      return { sent, failed, trialDelivered, trialFailed };
+    })().catch((error) => {
+      console.error("[Worker Cron] daily_push_reminders failed:", error);
+      throw error;
+    });
+
+    const task = Promise.allSettled([commissionTask, pushReminderTask]);
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
     await task;
   },
 };

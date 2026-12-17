@@ -11,6 +11,10 @@
 import { getFirebaseApp } from "../services/firebase.ts";
 import { getFirestoreDb } from "../services/firebase.ts";
 import { doc, getDoc, setDoc } from "firebase/firestore";
+import { getClientToken } from "../services/authService.ts";
+import { fetchWithFallback, parseResponseJson } from "../lib/apiClient.ts";
+
+let foregroundMessageHandlerAttached = false;
 
 export interface PushNotificationPreferences {
   userId: string;
@@ -176,7 +180,11 @@ export async function updatePushPreferences(
     const db = getFirestoreDb();
     if (db && userId) {
       const docRef = doc(db, "users", userId, "settings", "pushNotifications");
-      setDoc(docRef, updated, { merge: true }).catch(() => {});
+      // FCM registration tokens are private device credentials; keep them in local
+      // device state and the authenticated D1 subscription table, never Firestore.
+      const persistedPreferences = { ...updated };
+      delete persistedPreferences.fcmToken;
+      setDoc(docRef, persistedPreferences, { merge: true }).catch(() => {});
     }
   } catch {
     // Non-blocking
@@ -198,6 +206,19 @@ export async function requestFCMNotificationPermission(
   }
 
   try {
+    const app = getFirebaseApp();
+    if (!app) {
+      return { granted: false, error: "FIREBASE_NOT_CONFIGURED" };
+    }
+
+    const configuredVapidKey =
+      vapidKey ||
+      (import.meta as unknown as { env?: { VITE_FIREBASE_VAPID_KEY?: string } })?.env?.VITE_FIREBASE_VAPID_KEY;
+    if (!configuredVapidKey) {
+      return { granted: false, error: "VAPID_PUBLIC_KEY_NOT_CONFIGURED" };
+    }
+
+    // Do not request browser permission until Firebase and VAPID are ready.
     const permission = await Notification.requestPermission();
     if (permission !== "granted") {
       await updatePushPreferences(userId, {
@@ -208,18 +229,51 @@ export async function requestFCMNotificationPermission(
       return { granted: false, error: "مۆڵەتی ناردنی ئاگاداری ڕەتکرایەوە لە لایەن بەکارهێنەرەوە." };
     }
 
-    const app = getFirebaseApp();
-    if (!app) {
-      return { granted: true };
+    const registration = await navigator.serviceWorker.register(
+      "/firebase-cloud-messaging-push-scope/firebase-messaging-sw.js",
+      { scope: "/firebase-cloud-messaging-push-scope/" }
+    );
+    const { getMessaging, getToken, onMessage } = await import("firebase/messaging");
+    const messaging = getMessaging(app);
+    const token = await getToken(messaging, {
+      vapidKey: configuredVapidKey,
+      serviceWorkerRegistration: registration,
+    });
+    if (!foregroundMessageHandlerAttached) {
+      onMessage(messaging, (payload) => {
+        if (Notification.permission !== "granted") return;
+        const title = payload.data?.title || "زانا";
+        const body = payload.data?.body || "ئاگادارییەکی نوێت هەیە.";
+        void registration.showNotification(title, {
+          body,
+          icon: "/icons/icon-192x192.png",
+          badge: "/icons/icon-192x192.png",
+          tag: payload.data?.tag || "zana-notification",
+          data: { url: payload.data?.url || "/" },
+        });
+      });
+      foregroundMessageHandlerAttached = true;
+    }
+    if (!token) {
+      return { granted: false, error: "FCM_TOKEN_NOT_CREATED" };
     }
 
-    const { getMessaging, getToken } = await import("firebase/messaging");
-    const messaging = getMessaging(app);
-
-    // Get registration token
-    const token = await getToken(messaging, {
-      vapidKey: vapidKey || (import.meta as unknown as { env?: { VITE_FIREBASE_VAPID_KEY?: string } })?.env?.VITE_FIREBASE_VAPID_KEY,
+    const authToken = await getClientToken();
+    if (!authToken) {
+      return { granted: false, error: "AUTHENTICATION_REQUIRED" };
+    }
+    const response = await fetchWithFallback("/api/notifications/push/register", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({ token, userAgent: navigator.userAgent }),
     });
+    const result = await parseResponseJson<{ ok: boolean; error?: string }>(response);
+    if (!response.ok || !result?.ok) {
+      return { granted: false, error: result?.error || "PUSH_REGISTRATION_FAILED" };
+    }
 
     await updatePushPreferences(userId, {
       permissionRequested: true,
@@ -227,7 +281,6 @@ export async function requestFCMNotificationPermission(
       enabled: true,
       fcmToken: token,
     });
-
     return { granted: true, token };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
@@ -246,3 +299,42 @@ export const PUSH_MESSAGES = {
   WEEKLY_SUMMARY: (completedConceptsCount: number) =>
     `هەفتەی تەواو بوو — ${completedConceptsCount} بابەتت فێربوویت! 🌟`,
 };
+
+
+/**
+ * Revoke the server-side device subscription and clear the local FCM token.
+ * Returns false when the server could not confirm revocation.
+ */
+export async function revokePushNotifications(userId: string): Promise<boolean> {
+  const prefs = await getPushPreferences(userId);
+  const token = prefs.fcmToken;
+  if (!token) {
+    await updatePushPreferences(userId, { enabled: false, fcmToken: null });
+    return true;
+  }
+
+  try {
+    const authToken = await getClientToken();
+    if (!authToken) return false;
+    const response = await fetchWithFallback("/api/notifications/push/register", {
+      method: "DELETE",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${authToken}`,
+      },
+      body: JSON.stringify({ token }),
+    });
+    const result = await parseResponseJson<{ ok: boolean }>(response);
+    if (!response.ok || !result?.ok) return false;
+
+    const app = getFirebaseApp();
+    if (app) {
+      const { getMessaging, deleteToken } = await import("firebase/messaging");
+      await deleteToken(getMessaging(app)).catch(() => false);
+    }
+    await updatePushPreferences(userId, { enabled: false, fcmToken: null });
+    return true;
+  } catch {
+    return false;
+  }
+}

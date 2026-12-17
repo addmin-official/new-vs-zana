@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
 import worker from "../../worker/index.ts";
+import { parseJsonc } from "../../../scripts/resolve-kv.js";
 import {
   CANONICAL_APP_ORIGIN,
   CANONICAL_APP_HOSTNAME,
@@ -214,11 +215,7 @@ describe("ZANA Domain Configuration & Gated Workflow Verification", () => {
 
   it("reconciles wrangler.jsonc Custom Domains and Production KV bindings safely", () => {
     const rawWrangler = fs.readFileSync(path.join(process.cwd(), "wrangler.jsonc"), "utf8");
-    const stripped = rawWrangler
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .replace(/^\s*\/\/.*$/gm, "")
-      .replace(/,\s*([}\]])/g, "$1");
-    const cfg = JSON.parse(stripped) as {
+    const cfg = parseJsonc(rawWrangler) as {
       routes?: Array<{ pattern: string; custom_domain?: boolean }>;
       kv_namespaces?: Array<{ binding: string; id: string; preview_id?: string }>;
     };

@@ -16,6 +16,7 @@ process.env.ALLOW_TEST_AUTH_MOCK = "true";
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import worker from "../worker/index.ts";
+import { sendFcmWebPush } from "../server/notifications/fcmSender.ts";
 
 // ── helpers ────────────────────────────────────────────────────────────────
 
@@ -66,21 +67,49 @@ interface StoredPreference {
   weak_concept_enabled: number;
   assessment_enabled: number;
   system_enabled: number;
+  marketing_enabled: number;
   updated_at: number;
 }
 
 function createMockD1(preseeded: StoredNotification[] = [], preseededPrefs: StoredPreference[] = []) {
   const notifs: StoredNotification[] = [...preseeded];
   const prefs: StoredPreference[] = [...preseededPrefs];
+  const pushSubs: Array<{ id: string; student_id: string; token: string; user_agent: string; enabled: number; created_at: number; updated_at: number }> = [];
 
   return {
     _notifs: notifs,
     _prefs: prefs,
+    _pushSubs: pushSubs,
     prepare(sql: string) {
       let params: unknown[] = [];
       return {
         bind(...args: unknown[]) { params = args; return this; },
         async run() {
+          if (sql.includes("INSERT INTO push_subscriptions")) {
+            const [id, student_id, token, user_agent, created_at, updated_at] = params as [string, string, string, string, number, number];
+            const existing = pushSubs.find((item) => item.token === token);
+            if (existing) {
+              existing.student_id = student_id;
+              existing.user_agent = user_agent;
+              existing.enabled = 1;
+              existing.updated_at = updated_at;
+            } else {
+              pushSubs.push({ id, student_id, token, user_agent, enabled: 1, created_at, updated_at });
+            }
+            return { meta: { changes: 1 } };
+          }
+          if (sql.includes("DELETE FROM push_subscriptions")) {
+            const [student_id, token] = params as [string, string];
+            const index = pushSubs.findIndex((item) => item.student_id === student_id && item.token === token);
+            if (index >= 0) pushSubs.splice(index, 1);
+            return { meta: { changes: index >= 0 ? 1 : 0 } };
+          }
+          if (sql.includes("UPDATE push_subscriptions SET enabled = 0")) {
+            const [updated_at, id] = params as [number, string];
+            const item = pushSubs.find((entry) => entry.id === id);
+            if (item) { item.enabled = 0; item.updated_at = updated_at; }
+            return { meta: { changes: item ? 1 : 0 } };
+          }
           if (sql.includes("INSERT OR IGNORE INTO notifications")) {
             const [id, student_id, type, title, message, action_label, action_url, created_at, priority, dedup_key, expires_at] = params as [string, string, string, string, string, string|null, string|null, number, string, string, number|null];
             const exists = notifs.find(n => n.deduplication_key === dedup_key);
@@ -116,7 +145,8 @@ function createMockD1(preseeded: StoredNotification[] = [], preseededPrefs: Stor
               next_best_action_enabled: params[6] as number, deadlines_enabled: params[7] as number,
               task_recovery_enabled: params[8] as number, achievements_enabled: params[9] as number,
               weak_concept_enabled: params[10] as number, assessment_enabled: params[11] as number,
-              system_enabled: params[12] as number, updated_at: params[13] as number,
+              system_enabled: params[12] as number, marketing_enabled: params[13] as number,
+              updated_at: params[14] as number,
             };
             if (idx >= 0) prefs[idx] = row; else prefs.push(row);
             return { meta: { changes: 1 } };
@@ -200,6 +230,8 @@ describe("Blocker A — Notification routes return 503 DATABASE_UNAVAILABLE when
     ["POST", "/api/notifications/batch", { notifications: [{ id: "x", type: "test", title: "T", message: "M", deduplicationKey: "d" }] }],
     ["GET", "/api/notifications/preferences"],
     ["POST", "/api/notifications/preferences", { inAppEnabled: true }],
+    ["POST", "/api/notifications/push/register", { token: "x".repeat(120) }],
+    ["DELETE", "/api/notifications/push/register", { token: "x".repeat(120) }],
   ];
 
   for (const [method, path, body] of failedRoutes) {
@@ -284,7 +316,7 @@ describe("Blocker D — Notification ownership and student isolation", () => {
       daily_reminder_time: "20:00", quiet_hours_start: "23:00", quiet_hours_end: "06:00",
       plan_reminders_enabled: 1, next_best_action_enabled: 1, deadlines_enabled: 1,
       task_recovery_enabled: 1, achievements_enabled: 1, weak_concept_enabled: 1,
-      assessment_enabled: 1, system_enabled: 1, updated_at: Date.now()
+      assessment_enabled: 1, system_enabled: 1, marketing_enabled: 0, updated_at: Date.now()
     };
     const db = createMockD1([{ ...notifA }, { ...notifB }], [prefB]);
     // A posts to preferences — it should only write A's preferences, not B's
@@ -371,5 +403,60 @@ describe("Blocker D — Notification ownership and student isolation", () => {
     assert.ok(res.status >= 500, `DB write failure must not return 200: got ${res.status}`);
     const json = await res.json() as { error: string };
     assert.ok(json.error === "DATABASE_ERROR" || json.error === "DATABASE_UNAVAILABLE", `error must indicate db failure, got: ${json.error}`);
+  });
+});
+
+
+describe("Browser push registration and FCM delivery boundaries", () => {
+  test("registers and revokes an FCM token only for the authenticated student", async () => {
+    const db = createMockD1();
+    const token = `fcm_${"x".repeat(120)}`;
+    const register = await worker.handleRequest(
+      req("POST", "/api/notifications/push/register", TOKEN_A, { token, userAgent: "test-browser" }),
+      baseEnv(db) as never
+    );
+    assert.equal(register.status, 200);
+    assert.equal((db as unknown as { _pushSubs: Array<{ student_id: string; token: string }> })._pushSubs[0]?.student_id, UID_A);
+
+    const revoke = await worker.handleRequest(
+      req("DELETE", "/api/notifications/push/register", TOKEN_B, { token }),
+      baseEnv(db) as never
+    );
+    assert.equal(revoke.status, 200);
+    assert.equal((db as unknown as { _pushSubs: Array<{ student_id: string; token: string }> })._pushSubs.length, 1);
+
+    const ownerRevoke = await worker.handleRequest(
+      req("DELETE", "/api/notifications/push/register", TOKEN_A, { token }),
+      baseEnv(db) as never
+    );
+    assert.equal(ownerRevoke.status, 200);
+    assert.equal((db as unknown as { _pushSubs: Array<{ student_id: string; token: string }> })._pushSubs.length, 0);
+  });
+
+  test("rejects malformed FCM tokens", async () => {
+    const response = await worker.handleRequest(
+      req("POST", "/api/notifications/push/register", TOKEN_A, { token: "short" }),
+      baseEnv(createMockD1()) as never
+    );
+    assert.equal(response.status, 400);
+  });
+
+  test("requires an administrator for push campaigns", async () => {
+    const response = await worker.handleRequest(
+      req("POST", "/api/admin/notifications/campaign", TOKEN_A, {
+        title: "Test", message: "Test campaign", audience: "all_opted_in", actionUrl: "/home",
+      }),
+      baseEnv(createMockD1()) as never
+    );
+    assert.equal(response.status, 403);
+  });
+
+  test("fails closed when FCM service-account credentials are absent", async () => {
+    const result = await sendFcmWebPush(
+      { FIREBASE_PROJECT_ID: "gen-lang-client-0009572581" },
+      { token: `fcm_${"x".repeat(120)}`, title: "Test", body: "Test" }
+    );
+    assert.equal(result.ok, false);
+    assert.equal(result.error, "FCM_SERVICE_ACCOUNT_NOT_CONFIGURED");
   });
 });
